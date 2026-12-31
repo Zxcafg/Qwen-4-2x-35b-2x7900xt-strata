@@ -25,7 +25,21 @@ All benchmarks preserve `--ssd-experts` and `--ple-io mmap` (zero duplicate 16 G
 - **CPU:** Intel Xeon E5-2699 v3 (**AVX2 only**, no AVX-512)
 - **RAM:** 61 GiB DDR4 (only ~14–15 GiB used during serving, ~46–47 GiB free)
 - **Storage:** SATA SSD (PLE/n-gram table memory-mapped with `--ple-io mmap`)
-- **Software:** Ubuntu Linux, ROCm 10.2, Carnelian `efc077c`
+- **Software:** Ubuntu 26.04.1 LTS, Linux 7.0.0-48-generic, ROCm `10.2.0a20260930`, Carnelian `efc077c`
+
+### Exact Software & Toolchain Versions
+
+| Component | Exact Version |
+|---|---|
+| OS | `Ubuntu 26.04.1 LTS` |
+| Kernel | `Linux 7.0.0-48-generic` (`amdgpu.ppfeaturemask=0xfff7ffff`) |
+| ROCm SDK (Python venv) | `10.2.0a20260930` (`rocm`, `rocm-sdk-core`, `rocm-sdk-devel`, `rocm-sdk-device-gfx1100`, `rocm-sdk-libraries`) |
+| CMake / Ninja | `4.2.3` / `1.13.2` |
+| Python | `3.14.4` (host) / `3.12` (Strata launcher venv) |
+| FFmpeg | `8.0.1` |
+| Engine base | `android-imdad/Carnelian` commit `efc077c` (`v2026.12.15`, `rx7900xtx` branch) |
+| Server / launcher | `Niko1221/Strata` `0.2.29` (build `0.1.78`) |
+| hipBLASLt tuning table | `gfx1100-hipblaslt-100500.txt` (from Carnelian `terminal/tools/hip/`) |
 
 ## Model, Quantization & Weights
 
@@ -84,7 +98,8 @@ Patches in `patches/video/` wire multimodal image and long-video handling **dire
 - **`after_engine: true` (`vision-after-engine-on-video-port.patch`):** mandatory so the LLM allocates its prompt buffers before `strata-vision-hip` claims ~958 MiB on GPU1 (otherwise prefill collapses to ~1.1–1.3k tok/s).
 - **1 GB video upload endpoint (`video-upload-1gb.patch`):** `POST /v1/videos/upload` stores video files once and passes only the file path in chat requests (`STRATA_UPLOAD_MAX_MB`, `STRATA_VIDEO_MAX_MB`).
 - **Built-in chunked notebook (`video-full-watch.patch`):** clips **<= 1 min** go directly at **2 fps** (~6–18 s); longer videos split into **5-min windows** at **1 fps** / max **960x540** into a cached markdown notebook + summary (**12-min 1080p clip: 72/72 codes in 119 s**, follow-up **0.3 s**).
-- **Smart change-detection hook (`longvideo-page-hook.py` / `STRATA_VIDEO_PAGE`):**
+- **Smart change-detection hook (`longvideo-page-hook.py` + `scripts/video_watch_standalone.py`):**
+  - Ready-to-run standalone script wired directly into Strata via `STRATA_VIDEO_PAGE` (no external framework required).
   - 2-stage detector on `640x360` grayscale `32x32` blocks catches real outline changes (e.g., chalk on a board), ignores blinking cursors/jitter, adds the settled final frame (`SETTLED`), and drops black/fade/mid-slide transition frames (*"when in doubt, keep the frame"*).
   - **Parallel free-slot inference:** queries `GET /slots` and describes frames concurrently across `free_slots - 1` slots (always reserving 1 slot for interactive users).
   - **Optional CPU speech-to-text** (e.g., GigaAM ONNX on 8 CPU threads — leaves 100% of GPU VRAM for the 6x272k LLM).

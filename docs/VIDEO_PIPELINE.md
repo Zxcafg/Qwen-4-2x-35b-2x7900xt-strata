@@ -70,3 +70,50 @@ After collecting candidate frames:
 | 1 min 51 s | ~3 min | 163 |
 | ~13 min | ~11 min | 511 |
 | Repeat request (35 s, cached) | 31 s | cached |
+
+---
+
+## 4. Step-by-Step Setup
+
+A ready-to-use, self-contained implementation of the smart change-detection pipeline (no external vault or agent framework required) is included at **`scripts/video_watch_standalone.py`**.
+
+1. **Install Python and media dependencies:**
+   ```bash
+   sudo apt install -y ffmpeg
+   pip install numpy Pillow
+   ```
+
+2. **Build `strata-vision-hip` for `gfx1100`:**
+   Use the vision target from your Strata/Carnelian tree with ROCm `10.2.0a20260930`:
+   ```bash
+   cmake -G Ninja -S /path/to/strata/tools/vision -B /path/to/build-vision-hip \
+     -DCMAKE_BUILD_TYPE=Release \
+     -DSTRATA_VISION_HIP=ON \
+     -DSTRATA_VISION_HIP_ARCHS="gfx1100"
+   cmake --build /path/to/build-vision-hip --target strata-vision-hip -j 6
+   ```
+   Place `mmproj-BF16.gguf` and point `vision.exe` / `vision.mmproj` in `qwen4.json` to it with `"cuda_device": 1` and `"after_engine": true`.
+
+3. **Apply the video patches to Strata (`0.1.78`) in order:**
+   ```bash
+   cd /path/to/strata
+   git apply /path/to/repo/patches/video/vision-after-engine-on-video-port.patch
+   git apply /path/to/repo/patches/video/video-webui-on-0.1.78.patch
+   git apply /path/to/repo/patches/video/video-upload-1gb.patch
+   git apply /path/to/repo/patches/video/video-full-watch.patch
+   python3 /path/to/repo/patches/video/longvideo-page-hook.py serve/longvideo.py
+   ```
+
+4. **Enable the smart change-detection script directly on the Strata server:**
+   ```bash
+   export STRATA_VIDEO_PAGE=/path/to/repo/scripts/video_watch_standalone.py
+   export STRATA_API_KEY="YOUR_KEY"
+   export STRATA_VIDEO_CACHE_DIR="/path/to/video_cache"
+   python3 /path/to/strata/strata.py serve --profile qwen4.json --parallel 6
+   ```
+   Every local video uploaded via `POST /v1/videos/upload` or the WebUI will now run the 2-stage frame detector, parallel free-slot description, final summary, and SHA-256 caching automatically inside Strata. To disable the hook without restarting, unset/rename the script pointed to by `STRATA_VIDEO_PAGE`.
+
+5. **Run standalone (optional CLI test):**
+   ```bash
+   STRATA_API_KEY="YOUR_KEY" python3 scripts/video_watch_standalone.py /path/to/video.mp4
+   ```
