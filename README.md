@@ -1,8 +1,44 @@
 # Qwen4-35B-A3B Swift on 2x AMD RX 7900 XT (Strata / Carnelian, ROCm)
 
+![GPUs](https://img.shields.io/badge/GPUs-2x%20RX%207900%20XT%2020GB-ED1C24)
+![Tuning](https://img.shields.io/badge/TDP-231W%20Undervolted%20(-80%20mV)-2EA043)
+![Context](https://img.shields.io/badge/Context-6x272K%20(1.63M)-0969DA)
+![Decode](https://img.shields.io/badge/Decode-621--642%20tok%2Fs-8957E5)
+![Prefill](https://img.shields.io/badge/Prefill-8%2C125%20tok%2Fs-BF8700)
+![RAM](https://img.shields.io/badge/Host%20RAM-Near--Zero%20RAM-1F883D)
+![ROCm](https://img.shields.io/badge/ROCm-10.2-CC0000)
+![License](https://img.shields.io/badge/License-MIT-blue)
+
 Reproducible patch set, build script, configuration preset, and full benchmarks for running **Qwen4-35B-A3B Swift (`UD-IQ4_XS`)** across **2x Radeon RX 7900 XT (20 GB each, `gfx1100`)** on Linux/ROCm — even with the second GPU on a **PCIe 2.0 x4** slot and an **AVX2-only** CPU.
 
 > Owners of **2x RX 7900 XTX (24 GB each)** get the same patches and even more VRAM headroom for context or expert caching.
+
+## Why This Build? (Key Advantages)
+
+- **6x272K Parallel Context (1.63M Tokens) 100% in VRAM + Always-On Vision:** All 6 slots (`278,528` tokens each), **100% (10,240/10,240) experts**, Dual DFlash2, and `mmproj-BF16` vision fit simultaneously in 2x 20 GB VRAM — zero KV streaming, zero expert offload.
+- **621–642 tok/s Aggregate Decode (499 tok/s Even at Full 1.45M Context):** Dual-GPU DFlash2 + 2x3 pipelined groups + 16-row wide verifier + split confidence (`0.35` solo / `0.5` batch) — **203.2 tok/s** solo, **620.9 tok/s** avg (**642.2** peak) on 6x30k, **499.0 tok/s** at full 6x242k (`60/60` exact recall).
+- **8,125 tok/s Prefill with Q4_0 KV Cache:** Fast WMMA prompt attention patched for `q4_0` KV saves **~2.6 GiB/GPU** vs `int8` with virtually zero prefill loss and identical recall.
+- **Real Concurrent Prefill + Decode (No 4-Second Freezes):** `STRATA_PIPED_CONCURRENT_FORCE=1` keeps 5 active writers streaming at **80–83 tok/s** (**0.45–0.60 s** max stall, 6x shorter) while a 6th session prefills 30k at **7.6–8.0k tok/s**.
+- **Near-Zero System RAM Required:** `--ssd-experts` + `--ple-io mmap` eliminates the 16.25 GiB duplicate expert copy in RAM and keeps the 11.5 GiB PLE/n-gram table memory-mapped on SSD. Only the ~333 MiB token table + small runtime buffers live in RAM — practically no host RAM needed (easily runs on 16–32 GB RAM machines; our 61 GiB host sits at ~46–47 GiB free).
+- **Quiet, Undervolted, Budget-Platform Friendly:** Runs on **231 W min-TDP** undervolted cards (`-80 mV`, `2500 MHz` core, `2600 MHz` VRAM), an **AVX2-only** 2014 Xeon (`-DSTRATA_PORTABLE=ON`), a **PCIe 2.0 x4** second slot, and a **SATA SSD** — no expensive DDR5, PCIe 5.0, or AVX-512 platform required.
+- **Built-In Smart Long-Video Pipeline (Direct from Server):** 1 GB uploads, 2-stage visual change detector (keeps real slide/board edits, drops static/fade frames), parallel frame description across free `/slots`, optional CPU speech-to-text, and final whole-video summary with SHA-256 caching (**12-min 1080p video: 72/72 codes in 119 s, 0.3 s follow-up**).
+- **Rock-Solid RDNA3 Stability & Turnkey Patches:** Fixes the ROCm pinned-transfer `illegal memory access` crash (`0/18` crashes), ships a 3-step build script + drop-in JSON preset, and documents every benchmark and failed experiment in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+## Rig, GPU Tuning & Memory Footprint
+
+| Component | Details |
+|---|---|
+| **GPUs** | 2x AMD Radeon RX 7900 XT 20 GB (`gfx1100`): GPU0 PCIe 3.0 x16, GPU1 PCIe 2.0 x4 (display on a separate card, unused by LLM) |
+| **GPU Tuning (LACT, both cards)** | Minimum TDP **231 W**, max core clock **2500 MHz**, voltage offset **-80 mV**, VRAM clock **2600 MHz** (+100 MHz OC) |
+| **VRAM — GPU0** (`6x272k` + vision) | `20,035 / 20,464 MiB` (**429 MiB free** idle, **383 MiB** free peak) — 22 layers, 5,632 experts (`8.94 GiB`) + DFlash2 replica |
+| **VRAM — GPU1** (`6x272k` + vision) | `19,862 / 20,464 MiB` (**601 MiB free** idle, **558 MiB** free peak) — 18 layers, 4,608 experts (`7.31 GiB`) + DFlash2 replica + `mmproj-BF16` (`958 MiB`) |
+| **System RAM Footprint** | Near-zero LLM RAM overhead (`--ssd-experts --ple-io mmap` avoids the 16.25 GiB duplicate expert copy; only ~333 MiB token table + small buffers in RAM; ~14–15 GiB total OS+services used out of 61 GiB DDR4, **~46–47 GiB free**) |
+| **CPU / Storage** | Intel Xeon E5-2699 v3 (**AVX2 only**, no AVX-512), SATA SSD (PLE/n-gram table memory-mapped) |
+| **OS / Stack** | Ubuntu `26.04.1 LTS`, Linux `7.0.0-48-generic` (`amdgpu.ppfeaturemask=0xfff7ffff`), ROCm `10.2.0a20260930`, Carnelian `efc077c` |
+
+> **Call for Community Benchmarks (Full-Width PCIe 3.0 / 4.0 / 5.0):**
+> All numbers below were measured with **GPU1 bottlenecked on PCIe 2.0 x4**. On our board, direct GPU-to-GPU (P2P) bandwidth measured only **1.4–1.7 GB/s** — virtually identical to staging through host RAM (**1.5 GB/s**), even though P2P cut latency in half (**23–31 µs** vs **59 µs**). Because of that PCIe 2.0 x4 ceiling, direct GPU-to-GPU transfer gave no speedup on this machine.
+> If you have **2x RX 7900 XT / 7900 XTX on full-width PCIe 3.0 / 4.0 / 5.0 (x8/x8 or x16/x16)**, please test this build (and P2P transfers) and share your numbers in Issues — full-bandwidth PCIe lanes could unlock a noticeable extra boost on top of 620–642 tok/s!
 
 ## Headline Numbers (Measured on 2x RX 7900 XT 20 GB)
 
@@ -19,16 +55,7 @@ Reproducible patch set, build script, configuration preset, and full benchmarks 
 
 All benchmarks preserve `--ssd-experts` and `--ple-io mmap` (zero duplicate 16 GiB expert copy in system RAM, zero `KV streaming`). All speed and quality runs use **`/no_think`** (`temperature=0`, thinking disabled per prompt, server profile `"effort": "low"`). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for every full table, quality check, and failed experiment.
 
-## Reference Hardware
-
-- **GPUs:** 2x AMD Radeon RX 7900 XT 20 GB (`gfx1100`): GPU0 PCIe 3.0 x16, GPU1 PCIe 2.0 x4 (display runs on a separate card, unused by LLM)
-- **GPU tuning (LACT, both cards):** minimum TDP **231 W**, max core clock **2500 MHz**, voltage offset **-80 mV**, VRAM clock **2600 MHz** (+100 MHz OC)
-- **CPU:** Intel Xeon E5-2699 v3 (**AVX2 only**, no AVX-512)
-- **RAM:** 61 GiB DDR4 (only ~14–15 GiB used during serving, ~46–47 GiB free)
-- **Storage:** SATA SSD (PLE/n-gram table memory-mapped with `--ple-io mmap`)
-- **Software:** Ubuntu 26.04.1 LTS, Linux 7.0.0-48-generic, ROCm `10.2.0a20260930`, Carnelian `efc077c`
-
-### Exact Software & Toolchain Versions
+## Exact Software & Toolchain Versions
 
 | Component | Exact Version |
 |---|---|
