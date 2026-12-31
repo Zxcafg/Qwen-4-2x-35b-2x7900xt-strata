@@ -35,7 +35,7 @@ Reproducible patch set, build script, configuration preset, and full benchmarks 
 | **GPU Tuning (LACT, both cards)** | Max power limit capped at **231 W** (lowest allowed LACT slider), underclocked max core **2500 MHz**, voltage offset **-80 mV**, VRAM clock **2600 MHz** (+100 MHz OC) |
 | **VRAM — GPU0** (`6x272k` + vision) | `20,035 / 20,464 MiB` (**429 MiB free** idle, **383 MiB** free peak) — 22 layers, 5,632 experts (`8.94 GiB`) + DFlash2 replica |
 | **VRAM — GPU1** (`6x272k` + vision) | `19,862 / 20,464 MiB` (**601 MiB free** idle, **558 MiB** free peak) — 18 layers, 4,608 experts (`7.31 GiB`) + DFlash2 replica + `mmproj-BF16` (`958 MiB`) |
-| **System RAM Footprint** | **~2.9 GiB real private/anonymous RAM** across the entire LLM stack (`~2.5 GiB` engine + `~0.22 GiB` vision sidecar + `~0.18 GiB` launcher, `0 KiB` swap); the remaining `~12.5 GiB` in RSS is clean, instantly evictable OS page cache for the memory-mapped `IQ4_NL` PLE table on SSD (out of 61 GiB DDR4, **~46–47 GiB free**; runs comfortably on 16–32 GB RAM hosts) |
+| **System RAM Footprint** | **~2.9 GiB real private/anonymous RAM** across the entire LLM stack (`~2.5 GiB` engine + `~0.22 GiB` vision sidecar + `~0.18 GiB` launcher, `0 KiB` swap); the remaining `~12.5 GiB` in RSS is clean, instantly evictable OS page cache for the memory-mapped `IQ4_NL` PLE table on SSD (host: **64 GB DDR4-2400 server RAM**, 61 GiB usable, **~46–47 GiB free**; runs comfortably on 16–32 GB RAM hosts) |
 | **CPU / Storage** | Intel Xeon E5-2699 v3 (**AVX2 only**, no AVX-512), SATA SSD (PLE/n-gram table memory-mapped) |
 | **OS / Stack** | Ubuntu `26.04.1 LTS`, Linux `7.0.0-48-generic` (`amdgpu.ppfeaturemask=0xfff7ffff`), ROCm `10.2.0a20260930`, Carnelian `efc077c` |
 
@@ -62,7 +62,27 @@ Reproducible patch set, build script, configuration preset, and full benchmarks 
 | **1 writer during 2nd prefill (30k)** | stalled | **21.6 tok/s** (0.51 s stall, 8062 pf) | smooth streaming |
 | **Long video input (12 min, 1080p, 1-slot chunked)** | not supported | **119 s** (72/72 codes, 0.3 s follow-up) | 1-slot mode; smart hook scales up to 5 free slots |
 
-All benchmarks preserve `--ssd-experts` and `--ple-io mmap` (zero duplicate 16 GiB expert copy in system RAM, zero `KV streaming`). All speed and quality runs use **`/no_think`** (`temperature=0`, thinking disabled per prompt, server profile `"effort": "low"`). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for every full table, quality check, and failed experiment.
+All benchmarks preserve `--ssd-experts` and `--ple-io mmap` (zero duplicate 16 GiB expert copy in system RAM, zero `KV streaming`). All speed and quality runs above use **`/no_think`** (`temperature=0`, thinking disabled per prompt, server profile `"effort": "low"`). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for every full table, quality check, and failed experiment.
+
+### Real-World Workloads (1–6 Sessions) & Native Reasoning Effort
+
+Averaged across **3 distinct prompts per category** (Code: Python async client, Rust worker pool, C++20 TTL LRU cache · Prose: 3 essays · JSON: 3 schemas) at `temperature=0` across Qwen4's native reasoning levels (**`off` / `low` / `high` / `xhigh`**; Qwen4 has no `medium` level):
+
+![Real-World Workload Scaling 1 to 6 Sessions](docs/assets/workload_scaling_1_to_6.png)
+
+![Solo Decode Speed and Thinking Time by Effort](docs/assets/workload_and_reasoning.png)
+
+| Sessions (`effort=off`) | Code (Py/Rust/C++) | Prose (3 essays) | JSON (3 schemas) |
+|---:|---:|---:|---:|
+| **1 (solo avg)** | **220.0 tok/s** | **132.0 tok/s** | **220.1 tok/s** |
+| **2** | 193.8 tok/s | 148.8 tok/s | 307.5 tok/s |
+| **3** | 246.2 tok/s | 205.0 tok/s | 330.5 tok/s |
+| **4** | 295.4 tok/s | 222.9 tok/s | 385.4 tok/s |
+| **5** | 496.8 tok/s | 177.5 tok/s | 495.1 tok/s |
+| **6 (`off`)** | **592.0 tok/s** (98.7/slot) | **327.4 tok/s** (54.6/slot) | **622.8 tok/s** (103.8/slot) |
+| **6 (`high`, thinking on)** | 430.7 tok/s (23.5s think) | 257.6 tok/s (12.9s think) | 570.3 tok/s (5.9s think) |
+
+**Solo thinking times (3-task avg):** `off` **0.0 s** · `low` **0.5 / 1.4 / 2.1 s** (Code / Prose / JSON) · `high` **13.7 / 11.5 / 3.3 s** · `xhigh` **17.9 / 11.2 / 4.1 s**. Full per-task breakdown (Python vs Rust vs C++) and `low` 1–6 scaling are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md#9-real-world-workloads-16-sessions--native-qwen4-reasoning-effort).
 
 ## Exact Software & Toolchain Versions
 

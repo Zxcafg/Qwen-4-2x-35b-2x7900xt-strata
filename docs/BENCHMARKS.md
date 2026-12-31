@@ -140,6 +140,67 @@ Over a 14-second wall window, `piece2560_s10` produces ~3850 tokens across 5 wri
 
 ---
 
+## 9. Real-World Workloads (1–6 Sessions) & Native Qwen4 Reasoning Effort
+
+Measured on the live `6x272k` server (`temperature=0`, streaming client wall-clock throughput) across **3 distinct prompts per category** — **Code** (Python async `httpx` rate-limited client + pytest, Rust bounded worker pool + tests, C++20 thread-safe TTL LRU cache), **Prose** (3 ~450-word essays: lighthouse story, LLM bandwidth vs compute, transatlantic cable), and **JSON** (3 strict schemas: 8 GPU cluster nodes, 10 e-commerce orders, 10 CI/CD runs). Qwen4 exposes 4 native reasoning levels: **`off` / `low` / `high` / `xhigh`** (no `medium`).
+
+![Real-World Workload Scaling 1 to 6 Sessions](assets/workload_scaling_1_to_6.png)
+
+![Solo Decode Speed and Thinking Time by Effort](assets/workload_and_reasoning.png)
+
+### 9a. 1–6 Session Scaling (Wall-Clock `sum(tokens) / (last_end - first_tok)`)
+
+Because real tasks have variable output lengths (e.g., Rust finishes before Python), raw wall-clock 2–5 session runs include single-slot tail time and are therefore conservative compared to steady-state fixed-length needle runs.
+
+| Sessions | Effort | Code (Py/Rust/C++) | Prose (3 essays) | JSON (3 schemas) | Avg Think (s, C/P/J) |
+|---:|---|---:|---:|---:|---|
+| 1 | `off` | **220.0 tok/s** | **132.0 tok/s** | **220.1 tok/s** | 0.0 / 0.0 / 0.0 |
+| 2 | `off` | 193.8 (96.9/slot) | 148.8 (74.4/slot) | 307.5 (153.8/slot) | 0.0 / 0.0 / 0.0 |
+| 3 | `off` | 246.2 (82.1/slot) | 205.0 (68.3/slot) | 330.5 (110.2/slot) | 0.0 / 0.0 / 0.0 |
+| 4 | `off` | 295.4 (73.8/slot) | 222.9 (55.7/slot) | 385.4 (96.3/slot) | 0.0 / 0.0 / 0.0 |
+| 5 | `off` | 496.8 (99.4/slot) | 177.5 (35.5/slot) | 495.1 (99.0/slot) | 0.0 / 0.0 / 0.0 |
+| **6** | **`off`** | **592.0 (98.7/slot)** | **327.4 (54.6/slot)** | **622.8 (103.8/slot)** | 0.0 / 0.0 / 0.0 |
+| 1 | `low` | 217.8 tok/s | 138.5 tok/s | 217.5 tok/s | 0.5 / 1.4 / 2.1 |
+| 2 | `low` | 270.1 (135.0/slot) | 96.3 (48.2/slot) | 265.1 (132.6/slot) | 1.2 / 1.8 / 4.8 |
+| 3 | `low` | 371.8 (123.9/slot) | 198.3 (66.1/slot) | 340.1 (113.4/slot) | 1.2 / 2.2 / 3.4 |
+| 4 | `low` | 270.3 (67.6/slot) | 197.6 (49.4/slot) | 351.4 (87.9/slot) | 1.3 / 2.0 / 4.3 |
+| 5 | `low` | 433.0 (86.6/slot) | 293.5 (58.7/slot) | 390.3 (78.1/slot) | 1.3 / 2.7 / 6.6 |
+| **6** | **`low`** | **564.6 (94.1/slot)** | **244.6 (40.8/slot)** | **438.0 (73.0/slot)** | 1.8 / 3.4 / 4.7 |
+| **6** | **`high`** | **430.7 (71.8/slot)** | **257.6 (42.9/slot)** | **570.3 (95.1/slot)** | **23.5 / 12.9 / 5.9** |
+
+### 9b. Solo 3-Task Averages Across Native Reasoning Levels (36/36 `finish_reason=stop`)
+
+| Effort | Category | Mean Decode | Range (min–max) | Avg Think Time | Avg Think Tokens | Avg Total Tokens |
+|---|---|---:|---|---:|---:|---:|
+| `off` | Code | **220.0 tok/s** | 206.4–228.0 | 0.00 s | 0 | 1,375 |
+| `off` | Prose | **132.0 tok/s** | 123.0–146.6 | 0.00 s | 0 | 592 |
+| `off` | JSON | **220.1 tok/s** | 203.9–243.2 | 0.00 s | 0 | 1,569 |
+| `low` | Code | 217.8 tok/s | 183.7–243.2 | 0.52 s | 72 | 1,159 |
+| `low` | Prose | 138.5 tok/s | 134.9–145.1 | 1.39 s | 200 | 776 |
+| `low` | JSON | 217.5 tok/s | 180.8–241.4 | 2.05 s | 450 | 2,040 |
+| `high` | Code | 210.2 tok/s | 189.4–222.2 | 13.69 s | 2,575 | 4,117 |
+| `high` | Prose | 165.5 tok/s | 157.3–173.7 | 11.53 s | 1,873 | 2,446 |
+| `high` | JSON | 217.3 tok/s | 184.5–241.6 | 3.29 s | 700 | 2,601 |
+| `xhigh` | Code | 211.7 tok/s | 204.4–216.6 | 17.90 s | 3,517 | 5,017 |
+| `xhigh` | Prose | 175.8 tok/s | 152.9–195.0 | 11.19 s | 1,925 | 2,472 |
+| `xhigh` | JSON | 212.9 tok/s | 181.4–231.3 | 4.07 s | 872 | 2,483 |
+
+### 9c. Per-Task Solo Breakdown (Decode `tok/s` · Think Time `s`)
+
+| Task | `off` | `low` | `high` | `xhigh` |
+|---|---|---|---|---|
+| `code_python` (async `httpx`) | 225.7 · 0.0s | 226.5 · 0.04s | 218.9 · 14.7s | 214.1 · 13.6s |
+| `code_rust` (worker pool) | 206.4 · 0.0s | 183.7 · 1.49s | 189.4 · 26.2s | 204.4 · 31.8s |
+| `code_cpp` (C++20 TTL LRU) | 228.0 · 0.0s | 243.2 · 0.04s | 222.2 · 0.20s | 216.6 · 8.3s |
+| `prose_story` (lighthouse) | 123.0 · 0.0s | 134.9 · 0.38s | 165.6 · 7.7s | 195.0 · 13.8s |
+| `prose_tech` (LLM bw/compute) | 146.6 · 0.0s | 145.1 · 1.11s | 157.3 · 6.0s | 179.5 · 9.5s |
+| `prose_history` (telegraph) | 126.3 · 0.0s | 135.4 · 2.69s | 173.7 · 20.9s | 152.9 · 10.3s |
+| `json_cluster` (8 GPU nodes) | 243.2 · 0.0s | 241.4 · 0.09s | 241.6 · 1.8s | 225.9 · 1.1s |
+| `json_orders` (10 orders) | 213.3 · 0.0s | 230.4 · 5.99s | 225.8 · 7.6s | 231.3 · 9.5s |
+| `json_cicd` (10 CI/CD runs) | 203.9 · 0.0s | 180.8 · 0.06s | 184.5 · 0.5s | 181.4 · 1.6s |
+
+---
+
 ## What Did NOT Work
 
 - **Direct GPU-to-GPU P2P for DFlash2 over PCIe 2.0 x4:** slower (456–470 vs 473–486 tok/s), VRAM residency anomalies, and 4/14 failed code checks. Keep `STRATA_PEER_NO_P2P=1` and `STRATA_P2P_HANDOFF=0`.

@@ -448,13 +448,111 @@ def make_video_pipeline_demo():
     plt.close(fig)
 
 
+def make_workload_scaling_1_to_6():
+    # Measured 1-6 session aggregate wall-clock decode (tok/s), effort=off, diverse tasks (Py/Rust/C++, 3 Prose, 3 JSON)
+    sessions = np.array([1, 2, 3, 4, 5, 6])
+    code_off = [220.0, 193.8, 246.2, 295.4, 496.8, 592.0]
+    prose_off = [132.0, 148.8, 205.0, 222.9, 177.5, 327.4]
+    json_off = [220.1, 307.5, 330.5, 385.4, 495.1, 622.8]
+
+    fig, ax = plt.subplots(figsize=(11.0, 5.2))
+    style_ax(ax)
+
+    w = 0.25
+    b1 = ax.bar(sessions - w, code_off, width=w, color=BLUE, label="Code (Python / Rust / C++)")
+    b2 = ax.bar(sessions, prose_off, width=w, color=ORANGE, label="Prose (3 essays)")
+    b3 = ax.bar(sessions + w, json_off, width=w, color=GREEN, label="JSON (3 schemas)")
+
+    for bars in (b1, b2, b3):
+        for bar in bars:
+            h = bar.get_height()
+            ax.text(bar.get_x() + bar.get_width() / 2, h + 10, f"{h:.0f}",
+                    ha="center", va="bottom", fontsize=7.9, color=TEXT, fontweight="bold")
+
+    ax.set_xticks(sessions)
+    ax.set_xticklabels([f"{s} session{'s' if s > 1 else ''}" for s in sessions])
+    ax.set_ylabel("Aggregate Wall-Clock Decode (tok/s)", fontsize=10.2)
+    ax.set_ylim(0, 720)
+    ax.set_title("Real-World Workload Scaling: 1 to 6 Sessions (effort=off, temp=0, 2x RX 7900 XT)",
+                 fontsize=12.0, fontweight="bold", pad=13)
+    ax.legend(loc="upper left", facecolor=BG, edgecolor=GRID, fontsize=9.2)
+
+    fig.text(0.99, 0.015,
+             "Wall-clock sum(tokens)/(last_end-first_tok) with variable-length real prompts (6-way high: JSON 570, Code 431, Prose 258 tok/s)",
+             ha="right", va="bottom", fontsize=7.6, color=MUTED)
+    plt.tight_layout(rect=[0, 0.03, 1, 1])
+    fig.savefig(OUT_DIR / "workload_scaling_1_to_6.png", dpi=180, facecolor=BG)
+    plt.close(fig)
+
+
+def make_workload_and_reasoning():
+    efforts = ["off", "low", "high", "xhigh"]
+    x = np.arange(len(efforts))
+    w = 0.25
+
+    # Solo 3-task average decode speed (tok/s)
+    code_tps = [220.0, 217.8, 210.2, 211.7]
+    prose_tps = [132.0, 138.5, 165.5, 175.8]
+    json_tps = [220.1, 217.5, 217.3, 212.9]
+
+    # Solo 3-task average thinking duration (seconds)
+    code_thk = [0.00, 0.52, 13.69, 17.90]
+    prose_thk = [0.00, 1.39, 11.53, 11.19]
+    json_thk = [0.00, 2.05, 3.29, 4.07]
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.4, 5.1))
+
+    style_ax(ax1)
+    b1 = ax1.bar(x - w, code_tps, width=w, color=BLUE, label="Code (Py / Rust / C++)")
+    b2 = ax1.bar(x, prose_tps, width=w, color=ORANGE, label="Prose (3 essays)")
+    b3 = ax1.bar(x + w, json_tps, width=w, color=GREEN, label="JSON (3 schemas)")
+    for bars in (b1, b2, b3):
+        for bar in bars:
+            h = bar.get_height()
+            ax1.text(bar.get_x() + bar.get_width() / 2, h + 4, f"{h:.0f}",
+                     ha="center", va="bottom", fontsize=8.0, color=TEXT, fontweight="bold")
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(efforts, fontsize=9.5)
+    ax1.set_xlabel("Qwen4 Native reasoning_effort", fontsize=9.8)
+    ax1.set_ylabel("Solo Decode Speed (tok/s, 3-task avg)", fontsize=9.8)
+    ax1.set_ylim(0, 285)
+    ax1.set_title("Solo Decode Speed by Workload & Effort", fontsize=11.4, fontweight="bold", pad=12)
+    ax1.legend(loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=3,
+               facecolor=BG, edgecolor=GRID, fontsize=8.0)
+
+    style_ax(ax2)
+    t1 = ax2.bar(x - w, code_thk, width=w, color=BLUE, label="Code (Py / Rust / C++)")
+    t2 = ax2.bar(x, prose_thk, width=w, color=ORANGE, label="Prose (3 essays)")
+    t3 = ax2.bar(x + w, json_thk, width=w, color=GREEN, label="JSON (3 schemas)")
+    for bars in (t1, t2, t3):
+        for bar in bars:
+            h = bar.get_height()
+            lbl = "0s" if h == 0 else f"{h:.1f}s"
+            ax2.text(bar.get_x() + bar.get_width() / 2, h + 0.35, lbl,
+                     ha="center", va="bottom", fontsize=7.9, color=TEXT, fontweight="bold")
+    ax2.set_xticks(x)
+    ax2.set_xticklabels(efforts, fontsize=9.5)
+    ax2.set_xlabel("Qwen4 Native reasoning_effort", fontsize=9.8)
+    ax2.set_ylabel("Avg Thinking Time Before Answer (seconds)", fontsize=9.8)
+    ax2.set_ylim(0, 22.0)
+    ax2.set_title("Average Thinking Time by Workload & Effort", fontsize=11.4, fontweight="bold", pad=12)
+    ax2.legend(loc="upper center", bbox_to_anchor=(0.5, -0.18), ncol=3,
+               facecolor=BG, edgecolor=GRID, fontsize=8.0)
+
+    plt.tight_layout(rect=[0, 0.08, 1, 1], pad=1.8)
+    fig.savefig(OUT_DIR / "workload_and_reasoning.png", dpi=180, facecolor=BG)
+    plt.close(fig)
+
+
 def main():
     make_decode_scaling()
     make_dflash2_cliff_and_conf()
     make_q4_kv_and_vram()
     make_concurrent_prefill_decode()
     make_video_pipeline_demo()
-    print(f"Generated 5 charts in {OUT_DIR}")
+    make_workload_scaling_1_to_6()
+    make_workload_and_reasoning()
+    print(f"Generated 7 charts in {OUT_DIR}")
 
 
 if __name__ == "__main__":
