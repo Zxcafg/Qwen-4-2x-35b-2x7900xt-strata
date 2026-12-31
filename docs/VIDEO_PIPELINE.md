@@ -106,44 +106,43 @@ Each row shows a real filtering decision made by Stage 2 on [youtu.be/ISvT4Yp5dS
 
 ![10-Minute Synthetic Chalkboard — 28 Kept Frames](assets/video_examples/board_10min_kept.jpg)
 
-#### 3. Full `13:07` YouTube Video — All 7 Contact Sheets (`272` Kept out of `1,575` Scanned at 2 fps)
-Every single minute of [youtu.be/ISvT4Yp5dSg](https://youtu.be/ISvT4Yp5dSg) captured in full `2556x1920` resolution — **272** meaningful changed frames sent across free `/slots` for parallel description and final summary:
+#### 3. Full `13:07` YouTube Video — All 6 Contact Sheets (Stage 1 Candidates: `272` of `1,575` Scanned at 2 fps)
+Every single minute of [youtu.be/ISvT4Yp5dSg](https://youtu.be/ISvT4Yp5dSg) shown as **Stage 1 + `SETTLED` candidate frames** (`272` out of `1,575` scanned at 2 fps) — **before** Stage 2 drops the 16 remaining cross-fade/transition frames shown in Section 1 above (`removed_sheet1` & `removed_sheet2`, such as `00:43.0` and `00:53.0`). After Stage 2 removes those 16 transition frames, **`256` clean frames** are sent to Qwen across free `/slots`:
 
-**Sheet 1:**
+**Sheet 1 of 6:**
 
-![YouTube Video Contact Sheet 1 of 7](assets/video_examples/youtube_sheet1.jpg)
+![YouTube Video Contact Sheet 1 of 6](assets/video_examples/youtube_sheet1.jpg)
 
 <details>
-<summary><b>Click to expand Sheets 2–7 (remaining minutes of the 13:07 video)</b></summary>
+<summary><b>Click to expand Sheets 2–6 (remaining minutes of the 13:07 video)</b></summary>
 
-**Sheet 2:**
-![YouTube Video Contact Sheet 2 of 7](assets/video_examples/youtube_sheet2.jpg)
+**Sheet 2 of 6:**
+![YouTube Video Contact Sheet 2 of 6](assets/video_examples/youtube_sheet2.jpg)
 
-**Sheet 3:**
-![YouTube Video Contact Sheet 3 of 7](assets/video_examples/youtube_sheet3.jpg)
+**Sheet 3 of 6:**
+![YouTube Video Contact Sheet 3 of 6](assets/video_examples/youtube_sheet3.jpg)
 
-**Sheet 4:**
-![YouTube Video Contact Sheet 4 of 7](assets/video_examples/youtube_sheet4.jpg)
+**Sheet 4 of 6:**
+![YouTube Video Contact Sheet 4 of 6](assets/video_examples/youtube_sheet4.jpg)
 
-**Sheet 5:**
-![YouTube Video Contact Sheet 5 of 7](assets/video_examples/youtube_sheet5.jpg)
+**Sheet 5 of 6:**
+![YouTube Video Contact Sheet 5 of 6](assets/video_examples/youtube_sheet5.jpg)
 
-**Sheet 6:**
-![YouTube Video Contact Sheet 6 of 7](assets/video_examples/youtube_sheet6.jpg)
-
-**Sheet 7:**
-![YouTube Video Contact Sheet 7 of 7](assets/video_examples/youtube_sheet7.jpg)
+**Sheet 6 of 6:**
+![YouTube Video Contact Sheet 6 of 6](assets/video_examples/youtube_sheet6.jpg)
 
 </details>
 
-### Measured End-to-End Timings (with Smart Pipeline + CPU STT)
+### How Long Does a Full Video Take? (End-to-End Timings)
 
-| Clip length | Total time (question to answer) | Selected frames |
-|---|---:|---:|
-| 35 s (English speech) | 1 min 46 s | 74 |
-| 1 min 51 s | ~3 min | 163 |
-| ~13 min | ~11 min | 511 |
-| Repeat request (35 s, cached) | 31 s | cached |
+Total wall-clock time from uploading the video to receiving the final answer — **including** `ffmpeg` frame extraction, 2-stage filtering, parallel Qwen vision descriptions across free `/slots`, CPU speech-to-text (GigaAM ONNX on 8 CPU threads, 0 VRAM), and the final whole-video summary:
+
+| Clip length | Total processing time (start → final answer) | Frames described | Notes |
+|---|---:|---:|---|
+| `35 s` (English speech) | **1 min 46 s** | 74 | Cold run (no cache) |
+| `1 min 51 s` | **~3 min** | 163 | Cold run |
+| **`13 min` YouTube video** | **~11 min** | 511 | **Faster than real time** (measured on earlier detector before Stage 2 cut it to 256 frames) |
+| Repeat question (`35 s`) | **31 s** | cached | Served from SHA-256 cache |
 
 ---
 
