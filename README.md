@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B Swift on 2x AMD RX 7900 XT (Strata / Carnelian, ROCm)
 
 ![GPUs](https://img.shields.io/badge/GPUs-2x%20RX%207900%20XT%2020GB-ED1C24)
-![Tuning](https://img.shields.io/badge/Power%20Cap-231W%20(--80%20mV)-2EA043)
+![Tuning](https://img.shields.io/badge/Power%20Cap-231W%20(--80%20mV%20%7C%20VRAM%20%2B100%20MHz)-2EA043)
 ![Context](https://img.shields.io/badge/Context-6x272K%20(1.63M)-0969DA)
 ![Decode](https://img.shields.io/badge/Decode-621--642%20tok%2Fs-8957E5)
 ![Prefill](https://img.shields.io/badge/Prefill-8%2C125%20tok%2Fs-BF8700)
