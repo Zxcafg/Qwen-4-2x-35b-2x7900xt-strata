@@ -82,6 +82,60 @@ Only the 3 meaningful board states were sent to the vision model (plus speech
 transcript if CPU STT is enabled), avoiding redundant frames during static commentary.
 ````
 
+### Real Captured Examples (Full-Resolution Sheets)
+
+Source video used for the real-world test: **[youtu.be/ISvT4Yp5dSg](https://youtu.be/ISvT4Yp5dSg)** (`13:07` technical breakdown). All thumbnails are included strictly as a technical demonstration of the frame-change detector — all rights to the original video belong to its creator.
+
+#### 1. Kept vs. Removed Frames (`Before` | `REMOVED` | `After`, `00:08–09:28`)
+Each row shows a real filtering decision made by Stage 2 on [youtu.be/ISvT4Yp5dSg](https://youtu.be/ISvT4Yp5dSg):
+- **Left column:** kept clean frame *before* the transition.
+- **Middle column (red label `REMOVED`):** dropped cross-fade, mid-popup, slide-over, or dimmed transition frame.
+- **Right column:** kept clean settled frame *after* the transition.
+
+**Sheet 1 (`00:08–03:12`):**
+
+![Before, Removed, and After — Sheet 1 (00:08-03:12)](assets/video_examples/removed_sheet1_00m-03m.jpg)
+
+**Sheet 2 (`04:33–09:28`):**
+
+![Before, Removed, and After — Sheet 2 (04:33-09:28)](assets/video_examples/removed_sheet2_04m-09m.jpg)
+
+#### 2. 10-Minute Synthetic Chalkboard Test (`10:00` → `28` Kept Frames)
+- **Skipped (static, zero change):** `00:00–03:00`, `03:59–08:01`, `08:10–10:00` — over **8.5 minutes** skipped without sending redundant frames to the vision model.
+- **Kept (`28` frames):** every new chalk stroke (`F = m * a = 12 N`, `m = 4 kg, a = 3 m/s²`, and `Homework: page 57` at `08:01`).
+
+![10-Minute Synthetic Chalkboard — 28 Kept Frames](assets/video_examples/board_10min_kept.jpg)
+
+#### 3. Full `13:07` YouTube Video — All 7 Contact Sheets (`272` Kept out of `1,575` Scanned at 2 fps)
+Every single minute of [youtu.be/ISvT4Yp5dSg](https://youtu.be/ISvT4Yp5dSg) captured in full `2556x1920` resolution — **272** meaningful changed frames sent across free `/slots` for parallel description and final summary:
+
+**Sheet 1:**
+
+![YouTube Video Contact Sheet 1 of 7](assets/video_examples/youtube_sheet1.jpg)
+
+<details>
+<summary><b>Click to expand Sheets 2–7 (remaining minutes of the 13:07 video)</b></summary>
+
+**Sheet 2:**
+![YouTube Video Contact Sheet 2 of 7](assets/video_examples/youtube_sheet2.jpg)
+
+**Sheet 3:**
+![YouTube Video Contact Sheet 3 of 7](assets/video_examples/youtube_sheet3.jpg)
+
+**Sheet 4:**
+![YouTube Video Contact Sheet 4 of 7](assets/video_examples/youtube_sheet4.jpg)
+
+**Sheet 5:**
+![YouTube Video Contact Sheet 5 of 7](assets/video_examples/youtube_sheet5.jpg)
+
+**Sheet 6:**
+![YouTube Video Contact Sheet 6 of 7](assets/video_examples/youtube_sheet6.jpg)
+
+**Sheet 7:**
+![YouTube Video Contact Sheet 7 of 7](assets/video_examples/youtube_sheet7.jpg)
+
+</details>
+
 ### Measured End-to-End Timings (with Smart Pipeline + CPU STT)
 
 | Clip length | Total time (question to answer) | Selected frames |
