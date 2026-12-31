@@ -6,6 +6,8 @@ Video handling is wired **directly into the Strata server** (`serve/longvideo.py
 
 ## Architecture Overview
 
+![Smart Video Pipeline Visual Example](assets/video_pipeline_demo.png)
+
 1. **Vision sidecar (`strata-vision-hip`):** runs `mmproj-BF16.gguf` (~0.9 GiB) on GPU1 alongside the LLM trunk.
 2. **1 GB video upload endpoint (`patches/video/video-upload-1gb.patch`):** `POST /v1/videos/upload` stores the video once on disk and passes only the file path in subsequent chat requests (`STRATA_UPLOAD_MAX_MB`, `STRATA_VIDEO_MAX_MB`).
 3. **Direct short clips & chunked fallback (`patches/video/video-full-watch.patch`):** built directly into Strata.
@@ -61,6 +63,24 @@ After collecting candidate frames:
 ### Stage 5: Final Summary & SHA-256 Caching
 - Once all frame descriptions (and optional speech transcript) are complete, a final request generates a **concise summary** (5–10 sentences) covering the entire video.
 - Outputs are keyed by the video file's **SHA-256 hash**, so sending the same video again returns the cached result immediately.
+
+### Example Output (Notebook + Summary)
+
+````markdown
+## Visual Timeline (4 kept frames out of 72 scanned)
+
+- **[00:00]** Blackboard titled "Quadratic Eq." showing the general form `y = ax² + bx + c`.
+- **[00:25]** New line added underneath: discriminant formula `Δ = b² - 4ac` (caught by 32×32 outline delta; blinking cursor at 00:12 skipped).
+- **[00:31]** Settled final board after writing stops: adds root formula `x = (-b ± √Δ) / 2a` (cross-fade frame at 00:27 and blank frame at 00:35 dropped).
+
+## Summary
+
+The short lecture derives the quadratic formula in three steps on a chalkboard:
+starting from the standard equation `y = ax² + bx + c`, introducing the discriminant
+`Δ = b² - 4ac`, and finishing with the closed-form solution `x = (-b ± √Δ) / 2a`.
+Only the 3 meaningful board states were sent to the vision model (plus speech
+transcript if CPU STT is enabled), avoiding redundant frames during static commentary.
+````
 
 ### Measured End-to-End Timings (with Smart Pipeline + CPU STT)
 

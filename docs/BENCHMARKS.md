@@ -6,6 +6,8 @@ All runs preserve `--ssd-experts`, `--ple-io mmap`, 100% resident experts in VRA
 
 ## 1. Q4_0 KV Cache vs `int8` (Fast WMMA Prompt Attention)
 
+![Q4 KV vs INT8 and VRAM](assets/q4_kv_and_vram.png)
+
 Layout: 2x256K + 2x192K (4 concurrent slots):
 
 | Metric | `int8` KV | `q4_0` before patch | `q4_0` after fast WMMA kernel |
@@ -22,6 +24,8 @@ Enabling `q4_0` KV with the fast WMMA kernel freed ~2.6 GiB/GPU and unlocked **6
 ---
 
 ## 2. Dual DFlash2 Group Geometry & 16-Row Verifier Cliff
+
+![DFlash2 Verifier Cliff and Split Confidence](assets/dflash2_cliff_and_conf.png)
 
 Average of 2 runs per point, 6 active sessions (~30k context):
 
@@ -44,6 +48,8 @@ Average of 2 runs per point, 6 active sessions (~30k context):
 ---
 
 ## 3. Scaling: 1 to 6 Active Sessions (`q4fast` vs `601` vs `wide32` Fixed-4 vs Adaptive `744544`)
+
+![Decode Scaling 1-6 Sessions](assets/decode_scaling.png)
 
 | Sessions | `q4fast` | `601` (fixed 4) | `wide32` fixed 4 | `wide32` `744544` | Codes (fixed 4 / `744544`) |
 |---:|---:|---:|---:|---:|---|
@@ -117,6 +123,8 @@ Final config uses **split confidence**: `--draft-conf 0.35` (solo) + `STRATA_BAT
 ---
 
 ## 8. Concurrent Prefill + Decode (`conc0` vs `conc1` vs `STRATA_PIPED_READ_PIECE=2560`)
+
+![Concurrent Prefill and Decode](assets/concurrent_prefill_decode.png)
 
 Cold 30k prefill arriving while 5 sessions (or 1 session) are actively decoding (writer codes 10/10 in all runs):
 

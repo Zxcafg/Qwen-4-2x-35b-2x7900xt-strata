@@ -36,11 +36,17 @@ Reproducible patch set, build script, configuration preset, and full benchmarks 
 | **CPU / Storage** | Intel Xeon E5-2699 v3 (**AVX2 only**, no AVX-512), SATA SSD (PLE/n-gram table memory-mapped) |
 | **OS / Stack** | Ubuntu `26.04.1 LTS`, Linux `7.0.0-48-generic` (`amdgpu.ppfeaturemask=0xfff7ffff`), ROCm `10.2.0a20260930`, Carnelian `efc077c` |
 
+![Q4 KV Attention and VRAM Breakdown](docs/assets/q4_kv_and_vram.png)
+
 > **Call for Community Benchmarks (Full-Width PCIe 3.0 / 4.0 / 5.0):**
 > All numbers below were measured with **GPU1 bottlenecked on PCIe 2.0 x4**. On our board, direct GPU-to-GPU (P2P) bandwidth measured only **1.4–1.7 GB/s** — virtually identical to staging through host RAM (**1.5 GB/s**), even though P2P cut latency in half (**23–31 µs** vs **59 µs**). Because of that PCIe 2.0 x4 ceiling, direct GPU-to-GPU transfer gave no speedup on this machine.
 > If you have **2x RX 7900 XT / 7900 XTX on full-width PCIe 3.0 / 4.0 / 5.0 (x8/x8 or x16/x16)**, please test this build (and P2P transfers) and share your numbers in Issues — full-bandwidth PCIe lanes could unlock a noticeable extra boost on top of 620–642 tok/s!
 
 ## Headline Numbers (Measured on 2x RX 7900 XT 20 GB)
+
+![Decode Scaling 1-6 Sessions](docs/assets/decode_scaling.png)
+
+![Concurrent Prefill and Decode](docs/assets/concurrent_prefill_decode.png)
 
 | Metric | Baseline (`q4fast`, Q4 KV) | Final (`wide32` + Dual DF2) | Delta |
 |---|---:|---:|---|
@@ -123,6 +129,8 @@ With `--ssd-experts`, the engine normally disables `STRATA_PIPED_CONCURRENT=1` b
 
 ### 5. Image & Smart Long-Video Pipeline (Direct from Strata Server)
 Patches in `patches/video/` wire multimodal image and long-video handling **directly into the Strata server** (no external agent framework needed). Full architecture and thresholds: [docs/VIDEO_PIPELINE.md](docs/VIDEO_PIPELINE.md).
+
+![Smart Video Pipeline Example](docs/assets/video_pipeline_demo.png)
 - **`after_engine: true` (`vision-after-engine-on-video-port.patch`):** mandatory so the LLM allocates its prompt buffers before `strata-vision-hip` claims ~958 MiB on GPU1 (otherwise prefill collapses to ~1.1–1.3k tok/s).
 - **1 GB video upload endpoint (`video-upload-1gb.patch`):** `POST /v1/videos/upload` stores video files once and passes only the file path in chat requests (`STRATA_UPLOAD_MAX_MB`, `STRATA_VIDEO_MAX_MB`).
 - **Built-in chunked notebook (`video-full-watch.patch`):** clips **<= 1 min** go directly at **2 fps** (~6–18 s); longer videos split into **5-min windows** at **1 fps** / max **960x540** into a cached markdown notebook + summary (**12-min 1080p clip: 72/72 codes in 119 s on 1 slot**, follow-up **0.3 s**).
