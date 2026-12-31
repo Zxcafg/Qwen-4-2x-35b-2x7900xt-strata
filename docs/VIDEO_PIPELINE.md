@@ -106,8 +106,8 @@ Each row shows a real filtering decision made by Stage 2 on [youtu.be/ISvT4Yp5dS
 
 ![10-Minute Synthetic Chalkboard — 28 Kept Frames](assets/video_examples/board_10min_kept.jpg)
 
-#### 3. Full `13:07` YouTube Video — Final `256` Clean Kept Frames (After Stage 2 Transition Removal)
-Every single minute of [youtu.be/ISvT4Yp5dSg](https://youtu.be/ISvT4Yp5dSg) **after** Stage 2 removed the 16 cross-fade/transition frames shown in Section 1 above (`removed_sheet1` & `removed_sheet2`). Out of **1,575** frames scanned at 2 fps, Stage 1 selected `272` candidates and Stage 2 delivered these **`256` clean frames** to Qwen across free `/slots`:
+#### 3. Full `13:07` YouTube Video — All `272` Stage 1 Frames (`REMOVED` Marked in Red → `256` Clean Kept)
+Every single minute of [youtu.be/ISvT4Yp5dSg](https://youtu.be/ISvT4Yp5dSg) (`1,575` frames scanned at 2 fps). All **272** Stage 1 candidates are shown below, with the **16 transition/cross-fade frames dropped by Stage 2** highlighted with a **red border and `REMOVED` badge** — leaving **`256` clean frames** sent to Qwen across free `/slots`:
 
 **Sheet 1 of 6:**
 
@@ -130,6 +130,20 @@ Every single minute of [youtu.be/ISvT4Yp5dSg](https://youtu.be/ISvT4Yp5dSg) **af
 
 **Sheet 6 of 6:**
 ![YouTube Video Contact Sheet 6 of 6](assets/video_examples/youtube_sheet6.jpg)
+
+</details>
+
+#### 4. Dynamic Motion Video — Drone Tracking an Airplane (`3 min`, Continuous Camera Motion)
+Unlike static slides or a chalkboard, a moving drone camera changes *every pixel* continuously. Below is the detector output on a real **3-minute drone-tracking-airplane flight** — showing that it keeps sharp, well-spaced frames across fast horizon/terrain motion while preserving the tracked aircraft in view:
+
+**Selected frames (Sheet 1, `0.0 s – 35.8 s`):**
+
+![Drone Tracking Airplane — Selected Frames Sheet 1](assets/video_examples/drone_flight_selected_sheet1.jpg)
+
+<details>
+<summary><b>Click to expand full 3-minute flight coverage comparison</b></summary>
+
+![Drone Tracking Airplane — Full 3-Minute Coverage](assets/video_examples/drone_flight_coverage.jpg)
 
 </details>
 
