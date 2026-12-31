@@ -79,14 +79,16 @@ With `--ssd-experts`, the engine normally disables `STRATA_PIPED_CONCURRENT=1` b
 - 1 active writer during a 30k prefill runs at **21.6 tok/s** (**0.51 s max gap**, 8062 tok/s prefill).
 - Zero crashes, zero memory faults, `0.0 MB from storage` during requests.
 
-### 5. Image & Chunked Long-Video Input
-Patches in `patches/video/` add multimodal image and video support to Strata WebUI and server:
-- **`after_engine: true` (`vision-after-engine-on-video-port.patch`):** mandatory so the main engine allocates its prompt buffers before `strata-vision-hip` claims ~958 MiB on GPU1. Without it, the engine borrows expert cache slots and prefill collapses to ~1.1–1.3k tok/s.
-- **1 GB upload endpoint (`video-upload-1gb.patch`):** `POST /v1/videos/upload` stores video files once and passes only the file path in chat requests (`STRATA_UPLOAD_MAX_MB`, `STRATA_VIDEO_MAX_MB`).
-- **Full-video chunked notebook (`video-full-watch.patch`):**
-  - Videos **<= 1 min:** frames extracted at **2 fps** and sent directly (~6–18 s on GPU1).
-  - Videos **> 1 min:** split into **5-minute chunks** at **1 fps**, scaled down to max **960x540** (preserving aspect ratio). The model watches each chunk, records timestamped notes and a summary into a markdown notebook (`notebooks/<video>.md`), and answers questions from the notebook. (Audio is not processed.)
-  - Measured on a **12-minute 1080p** video with on-screen codes: **72/72 codes captured in 119 s**; follow-up questions in **0.3 s**.
+### 5. Image & Smart Long-Video Pipeline (Direct from Strata Server)
+Patches in `patches/video/` wire multimodal image and long-video handling **directly into the Strata server** (no external agent framework needed). Full architecture and thresholds: [docs/VIDEO_PIPELINE.md](docs/VIDEO_PIPELINE.md).
+- **`after_engine: true` (`vision-after-engine-on-video-port.patch`):** mandatory so the LLM allocates its prompt buffers before `strata-vision-hip` claims ~958 MiB on GPU1 (otherwise prefill collapses to ~1.1–1.3k tok/s).
+- **1 GB video upload endpoint (`video-upload-1gb.patch`):** `POST /v1/videos/upload` stores video files once and passes only the file path in chat requests (`STRATA_UPLOAD_MAX_MB`, `STRATA_VIDEO_MAX_MB`).
+- **Built-in chunked notebook (`video-full-watch.patch`):** clips **<= 1 min** go directly at **2 fps** (~6–18 s); longer videos split into **5-min windows** at **1 fps** / max **960x540** into a cached markdown notebook + summary (**12-min 1080p clip: 72/72 codes in 119 s**, follow-up **0.3 s**).
+- **Smart change-detection hook (`longvideo-page-hook.py` / `STRATA_VIDEO_PAGE`):**
+  - 2-stage detector on `640x360` grayscale `32x32` blocks catches real outline changes (e.g., chalk on a board), ignores blinking cursors/jitter, adds the settled final frame (`SETTLED`), and drops black/fade/mid-slide transition frames (*"when in doubt, keep the frame"*).
+  - **Parallel free-slot inference:** queries `GET /slots` and describes frames concurrently across `free_slots - 1` slots (always reserving 1 slot for interactive users).
+  - **Optional CPU speech-to-text** (e.g., GigaAM ONNX on 8 CPU threads — leaves 100% of GPU VRAM for the 6x272k LLM).
+  - **Final whole-video summary** + **SHA-256 caching** (measured: 35 s -> 74 frames in 1m46s; ~13 min -> 511 frames in ~11 min).
 
 ### 6. RDNA3 / Linux Stability & Memory Discipline
 - `GPU_PINNED_MIN_XFER_SIZE=1048576` — workaround for ROCm `illegal memory access` during small pinned transfers (~1/6 crash rate -> 0/18).
