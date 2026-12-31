@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B Swift on 2x AMD RX 7900 XT (Strata / Carnelian, ROCm)
 
 ![GPUs](https://img.shields.io/badge/GPUs-2x%20RX%207900%20XT%2020GB-ED1C24)
-![Tuning](https://img.shields.io/badge/TDP-231W%20Undervolted%20(-80%20mV)-2EA043)
+![Tuning](https://img.shields.io/badge/Power%20Cap-231W%20(-80%20mV)-2EA043)
 ![Context](https://img.shields.io/badge/Context-6x272K%20(1.63M)-0969DA)
 ![Decode](https://img.shields.io/badge/Decode-621--642%20tok%2Fs-8957E5)
 ![Prefill](https://img.shields.io/badge/Prefill-8%2C125%20tok%2Fs-BF8700)
@@ -20,8 +20,8 @@ Reproducible patch set, build script, configuration preset, and full benchmarks 
 - **8,125 tok/s Prefill with Q4_0 KV Cache:** Fast WMMA prompt attention patched for `q4_0` KV saves **~2.6 GiB/GPU** vs `int8` with virtually zero prefill loss and identical recall.
 - **Real Concurrent Prefill + Decode (No 4-Second Freezes):** `STRATA_PIPED_CONCURRENT_FORCE=1` keeps 5 active writers streaming at **80–83 tok/s** (**0.45–0.60 s** max stall, 6x shorter) while a 6th session prefills 30k at **7.6–8.0k tok/s**.
 - **Near-Zero System RAM Required:** `--ssd-experts` + `--ple-io mmap` eliminates the 16.25 GiB duplicate expert copy in RAM and keeps the 11.5 GiB PLE/n-gram table memory-mapped on SSD. Only the ~333 MiB token table + small runtime buffers live in RAM — practically no host RAM needed (easily runs on 16–32 GB RAM machines; our 61 GiB host sits at ~46–47 GiB free).
-- **Quiet, Undervolted, Budget-Platform Friendly:** Runs on **231 W min-TDP** undervolted cards (`-80 mV`, `2500 MHz` core, `2600 MHz` VRAM), an **AVX2-only** 2014 Xeon (`-DSTRATA_PORTABLE=ON`), a **PCIe 2.0 x4** second slot, and a **SATA SSD** — no expensive DDR5, PCIe 5.0, or AVX-512 platform required.
-- **Built-In Smart Long-Video Pipeline (Direct from Server):** 1 GB uploads, 2-stage visual change detector (keeps real slide/board edits, drops static/fade frames), parallel frame description across free `/slots`, optional CPU speech-to-text, and final whole-video summary with SHA-256 caching (**12-min 1080p video: 72/72 codes in 119 s, 0.3 s follow-up**).
+- **Quiet, Undervolted, Budget-Platform Friendly:** Runs on **231 W power cap** (lowest allowed LACT limit), underclocked **2500 MHz** max core, **-80 mV** undervolt, and **2600 MHz** VRAM (+100 MHz OC), an **AVX2-only** 2014 Xeon (`-DSTRATA_PORTABLE=ON`), a **PCIe 2.0 x4** second slot, and a **SATA SSD** — no expensive DDR5, PCIe 5.0, or AVX-512 platform required.
+- **Built-In Smart Long-Video Pipeline (Direct from Server, Auto-Parallel Across Free Slots):** 1 GB uploads, 2-stage visual change detector (keeps real slide/board edits, drops static/fade frames), optional CPU speech-to-text, and final whole-video summary with SHA-256 caching. Queries `GET /slots` and dynamically dispatches frame descriptions across all idle slots (`free_slots - 1`, up to **5 parallel slots** on a 6-slot server while always reserving 1 slot for interactive chat). Also includes a built-in 1-slot chunked notebook fallback (**12-min 1080p clip: 72/72 codes in 119 s on 1 slot**, 0.3 s cached follow-up).
 - **Rock-Solid RDNA3 Stability & Turnkey Patches:** Fixes the ROCm pinned-transfer `illegal memory access` crash (`0/18` crashes), ships a 3-step build script + drop-in JSON preset, and documents every benchmark and failed experiment in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Rig, GPU Tuning & Memory Footprint
@@ -29,7 +29,7 @@ Reproducible patch set, build script, configuration preset, and full benchmarks 
 | Component | Details |
 |---|---|
 | **GPUs** | 2x AMD Radeon RX 7900 XT 20 GB (`gfx1100`): GPU0 PCIe 3.0 x16, GPU1 PCIe 2.0 x4 (display on a separate card, unused by LLM) |
-| **GPU Tuning (LACT, both cards)** | Minimum TDP **231 W**, max core clock **2500 MHz**, voltage offset **-80 mV**, VRAM clock **2600 MHz** (+100 MHz OC) |
+| **GPU Tuning (LACT, both cards)** | Max power limit capped at **231 W** (lowest allowed LACT slider), underclocked max core **2500 MHz**, voltage offset **-80 mV**, VRAM clock **2600 MHz** (+100 MHz OC) |
 | **VRAM — GPU0** (`6x272k` + vision) | `20,035 / 20,464 MiB` (**429 MiB free** idle, **383 MiB** free peak) — 22 layers, 5,632 experts (`8.94 GiB`) + DFlash2 replica |
 | **VRAM — GPU1** (`6x272k` + vision) | `19,862 / 20,464 MiB` (**601 MiB free** idle, **558 MiB** free peak) — 18 layers, 4,608 experts (`7.31 GiB`) + DFlash2 replica + `mmproj-BF16` (`958 MiB`) |
 | **System RAM Footprint** | Near-zero LLM RAM overhead (`--ssd-experts --ple-io mmap` avoids the 16.25 GiB duplicate expert copy; only ~333 MiB token table + small buffers in RAM; ~14–15 GiB total OS+services used out of 61 GiB DDR4, **~46–47 GiB free**) |
@@ -51,7 +51,7 @@ Reproducible patch set, build script, configuration preset, and full benchmarks 
 | **6-session prefill** (30k ctx) | 7750 tok/s | **8073–8125 tok/s** | +4.8% |
 | **5 writers during 6th prefill (30k)** | 9–17 tok/s (3.7 s stall) | **80–83 tok/s** (**0.55–0.64 s stall**) | **5–9x faster, 6x shorter stall** |
 | **1 writer during 2nd prefill (30k)** | stalled | **21.6 tok/s** (0.51 s stall, 8062 pf) | smooth streaming |
-| **Long video input (12 min, 1080p)** | not supported | **119 s** (72/72 codes, 0.3 s follow-up) | chunked notebook |
+| **Long video input (12 min, 1080p, 1-slot chunked)** | not supported | **119 s** (72/72 codes, 0.3 s follow-up) | 1-slot mode; smart hook scales up to 5 free slots |
 
 All benchmarks preserve `--ssd-experts` and `--ple-io mmap` (zero duplicate 16 GiB expert copy in system RAM, zero `KV streaming`). All speed and quality runs use **`/no_think`** (`temperature=0`, thinking disabled per prompt, server profile `"effort": "low"`). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for every full table, quality check, and failed experiment.
 
@@ -125,7 +125,7 @@ With `--ssd-experts`, the engine normally disables `STRATA_PIPED_CONCURRENT=1` b
 Patches in `patches/video/` wire multimodal image and long-video handling **directly into the Strata server** (no external agent framework needed). Full architecture and thresholds: [docs/VIDEO_PIPELINE.md](docs/VIDEO_PIPELINE.md).
 - **`after_engine: true` (`vision-after-engine-on-video-port.patch`):** mandatory so the LLM allocates its prompt buffers before `strata-vision-hip` claims ~958 MiB on GPU1 (otherwise prefill collapses to ~1.1–1.3k tok/s).
 - **1 GB video upload endpoint (`video-upload-1gb.patch`):** `POST /v1/videos/upload` stores video files once and passes only the file path in chat requests (`STRATA_UPLOAD_MAX_MB`, `STRATA_VIDEO_MAX_MB`).
-- **Built-in chunked notebook (`video-full-watch.patch`):** clips **<= 1 min** go directly at **2 fps** (~6–18 s); longer videos split into **5-min windows** at **1 fps** / max **960x540** into a cached markdown notebook + summary (**12-min 1080p clip: 72/72 codes in 119 s**, follow-up **0.3 s**).
+- **Built-in chunked notebook (`video-full-watch.patch`):** clips **<= 1 min** go directly at **2 fps** (~6–18 s); longer videos split into **5-min windows** at **1 fps** / max **960x540** into a cached markdown notebook + summary (**12-min 1080p clip: 72/72 codes in 119 s on 1 slot**, follow-up **0.3 s**).
 - **Smart change-detection hook (`longvideo-page-hook.py` + `scripts/video_watch_standalone.py`):**
   - Ready-to-run standalone script wired directly into Strata via `STRATA_VIDEO_PAGE` (no external framework required).
   - 2-stage detector on `640x360` grayscale `32x32` blocks catches real outline changes (e.g., chalk on a board), ignores blinking cursors/jitter, adds the settled final frame (`SETTLED`), and drops black/fade/mid-slide transition frames (*"when in doubt, keep the frame"*).

@@ -26,7 +26,7 @@ Works out of the box inside `serve/longvideo.py` with no external hook:
 
 - **Videos <= 1 min:** frames extracted at **2 fps** and sent directly (~6–18 s on GPU1; images take ~1 s).
 - **Videos > 1 min:** split into **5-minute windows** at **1 fps**, scaled down to max **960x540** pixels by area (preserving aspect ratio). Each window is described with timestamps into a cached markdown notebook (`notebooks/<video>.md`), followed by a concise summary. (No audio.)
-- **Measured (12-minute 1080p clip with on-screen codes):** **72/72 codes** captured in **119 s**; follow-up questions answered in **0.3 s**.
+- **Measured (12-minute 1080p clip with on-screen codes):** **72/72 codes** captured in **119 s** (1 slot, sequential 5-min windows); follow-up questions answered in **0.3 s**.
 
 ## 3. Smart Change-Detection Pipeline (`STRATA_VIDEO_PAGE` Hook)
 
