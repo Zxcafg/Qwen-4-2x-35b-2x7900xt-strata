@@ -1,11 +1,13 @@
 # Qwen4-35B-A3B Swift on 2x AMD RX 7900 XT (Strata / Carnelian, ROCm)
 
+![Engine](https://img.shields.io/badge/Engine-Strata%20%2F%20Carnelian%20(HIP)-0A7E8C)
 ![GPUs](https://img.shields.io/badge/GPUs-2x%20RX%207900%20XT%2020GB-ED1C24)
 ![Tuning](https://img.shields.io/badge/Power%20Cap-231W%20(--80%20mV%20%7C%20VRAM%20%2B100%20MHz)-2EA043)
 ![Context](https://img.shields.io/badge/Context-6x272K%20(1.63M)-0969DA)
-![Decode](https://img.shields.io/badge/Decode-621--642%20tok%2Fs-8957E5)
-![Prefill](https://img.shields.io/badge/Prefill-8%2C125%20tok%2Fs-BF8700)
-![RAM](https://img.shields.io/badge/Host%20RAM-Near--Zero%20RAM-1F883D)
+![Solo Decode](https://img.shields.io/badge/Solo%20Decode-203%20tok%2Fs%20(1%20slot)-6E40C9)
+![6-Way Decode](https://img.shields.io/badge/6--Way%20Decode-621--642%20tok%2Fs%20(6%20slots)-8957E5)
+![Prefill](https://img.shields.io/badge/Prefill-8%2C125%20tok%2Fs%20(7.6--8.0k%20concurrent)-BF8700)
+![RAM](https://img.shields.io/badge/LLM%20RAM-~2.9%20GiB%20Private%20(%2Bmmap%20PLE)-1F883D)
 ![ROCm](https://img.shields.io/badge/ROCm-10.2-CC0000)
 ![License](https://img.shields.io/badge/License-MIT-blue)
 
@@ -19,7 +21,7 @@ Reproducible patch set, build script, configuration preset, and full benchmarks 
 - **621–642 tok/s Aggregate Decode (499 tok/s Even at Full 1.45M Context):** Dual-GPU DFlash2 + 2x3 pipelined groups + 16-row wide verifier + split confidence (`0.35` solo / `0.5` batch) — **203.2 tok/s** solo, **620.9 tok/s** avg (**642.2** peak) on 6x30k, **499.0 tok/s** at full 6x242k (`60/60` exact recall).
 - **8,125 tok/s Prefill with Q4_0 KV Cache:** Fast WMMA prompt attention patched for `q4_0` KV saves **~2.6 GiB/GPU** vs `int8` with virtually zero prefill loss and identical recall.
 - **Real Concurrent Prefill + Decode (No 4-Second Freezes):** `STRATA_PIPED_CONCURRENT_FORCE=1` keeps 5 active writers streaming at **80–83 tok/s** (**0.45–0.60 s** max stall, 6x shorter) while a 6th session prefills 30k at **7.6–8.0k tok/s**.
-- **Near-Zero System RAM Required:** `--ssd-experts` + `--ple-io mmap` eliminates the 16.25 GiB duplicate expert copy in RAM and keeps the 11.5 GiB PLE/n-gram table memory-mapped on SSD. Only the ~333 MiB token table + small runtime buffers live in RAM — practically no host RAM needed (easily runs on 16–32 GB RAM machines; our 61 GiB host sits at ~46–47 GiB free).
+- **Near-Zero System RAM Required (~2.9 GiB Private):** `--ssd-experts` + `--ple-io mmap` eliminates the 16.25 GiB duplicate expert copy in RAM and keeps the **`IQ4_NL` PLE/n-gram table** (`160,003,584 × 128`, ~11 GiB) memory-mapped on SSD as evictable OS page cache. The entire running LLM stack uses only **~2.9 GiB** of real non-evictable private/anonymous RAM (`~2.5 GiB` `strata` + `~0.22 GiB` `strata-vision-hip` + `~0.18 GiB` launcher, `Swap: 0`) — runs comfortably on 16–32 GB RAM machines (our 61 GiB host sits at ~46–47 GiB free).
 - **Quiet, Undervolted, Budget-Platform Friendly:** Runs on **231 W power cap** (lowest allowed LACT limit), underclocked **2500 MHz** max core, **-80 mV** undervolt, and **2600 MHz** VRAM (+100 MHz OC), an **AVX2-only** 2014 Xeon (`-DSTRATA_PORTABLE=ON`), a **PCIe 2.0 x4** second slot, and a **SATA SSD** — no expensive DDR5, PCIe 5.0, or AVX-512 platform required.
 - **Built-In Smart Long-Video Pipeline (Direct from Server, Auto-Parallel Across Free Slots):** 1 GB uploads, 2-stage visual change detector (keeps real slide/board edits, drops static/fade frames), optional CPU speech-to-text, and final whole-video summary with SHA-256 caching. Queries `GET /slots` and dynamically dispatches frame descriptions across all idle slots (`free_slots - 1`, up to **5 parallel slots** on a 6-slot server while always reserving 1 slot for interactive chat). Also includes a built-in 1-slot chunked notebook fallback (**12-min 1080p clip: 72/72 codes in 119 s on 1 slot**, 0.3 s cached follow-up).
 - **Rock-Solid RDNA3 Stability & Turnkey Patches:** Fixes the ROCm pinned-transfer `illegal memory access` crash (`0/18` crashes), ships a 3-step build script + drop-in JSON preset, and documents every benchmark and failed experiment in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
@@ -28,11 +30,12 @@ Reproducible patch set, build script, configuration preset, and full benchmarks 
 
 | Component | Details |
 |---|---|
+| **Engine** | Strata `0.2.29` / Carnelian `efc077c` (native HIP/ROCm, patched) |
 | **GPUs** | 2x AMD Radeon RX 7900 XT 20 GB (`gfx1100`): GPU0 PCIe 3.0 x16, GPU1 PCIe 2.0 x4 (display on a separate card, unused by LLM) |
 | **GPU Tuning (LACT, both cards)** | Max power limit capped at **231 W** (lowest allowed LACT slider), underclocked max core **2500 MHz**, voltage offset **-80 mV**, VRAM clock **2600 MHz** (+100 MHz OC) |
 | **VRAM — GPU0** (`6x272k` + vision) | `20,035 / 20,464 MiB` (**429 MiB free** idle, **383 MiB** free peak) — 22 layers, 5,632 experts (`8.94 GiB`) + DFlash2 replica |
 | **VRAM — GPU1** (`6x272k` + vision) | `19,862 / 20,464 MiB` (**601 MiB free** idle, **558 MiB** free peak) — 18 layers, 4,608 experts (`7.31 GiB`) + DFlash2 replica + `mmproj-BF16` (`958 MiB`) |
-| **System RAM Footprint** | Near-zero LLM RAM overhead (`--ssd-experts --ple-io mmap` avoids the 16.25 GiB duplicate expert copy; only ~333 MiB token table + small buffers in RAM; ~14–15 GiB total OS+services used out of 61 GiB DDR4, **~46–47 GiB free**) |
+| **System RAM Footprint** | **~2.9 GiB real private/anonymous RAM** across the entire LLM stack (`~2.5 GiB` engine + `~0.22 GiB` vision sidecar + `~0.18 GiB` launcher, `0 KiB` swap); the remaining `~12.5 GiB` in RSS is clean, instantly evictable OS page cache for the memory-mapped `IQ4_NL` PLE table on SSD (out of 61 GiB DDR4, **~46–47 GiB free**; runs comfortably on 16–32 GB RAM hosts) |
 | **CPU / Storage** | Intel Xeon E5-2699 v3 (**AVX2 only**, no AVX-512), SATA SSD (PLE/n-gram table memory-mapped) |
 | **OS / Stack** | Ubuntu `26.04.1 LTS`, Linux `7.0.0-48-generic` (`amdgpu.ppfeaturemask=0xfff7ffff`), ROCm `10.2.0a20260930`, Carnelian `efc077c` |
 
@@ -80,7 +83,7 @@ All benchmarks preserve `--ssd-experts` and `--ple-io mmap` (zero duplicate 16 G
 No model weights are modified or distributed in this repository. Use the standard upstream files:
 
 - **Base model:** `unsloth/Qwen4-35B-A3B-GGUF` — Swift heretic **`UD-IQ4_XS`** trunk40 pack (`swift-heretic-IQ4_XS-trunk40.gguf` + `pack/`).
-- **PLE / n-gram table:** `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` (`UD-Q4_K_M` shard 2 of 2), kept on SSD via `--ple-io mmap`.
+- **PLE / n-gram table:** `IQ4_NL` (`per_layer_token_embd.weight`, `160,003,584 × 128`, ~11 GiB on disk), from `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` (`UD-Q4_K_M` shard 2 of 2), kept on SSD via `--ple-io mmap`.
 - **Speculative drafter:** `DFlash2` `Q8_0` pack (`qwen3.8-flash-next-dflash2.q8.pack`).
 - **Vision projector:** `mmproj-BF16.gguf` (~0.9 GiB, placed on GPU1 via `strata-vision-hip` with `after_engine: true`).
 - **KV cache quantization:** **`q4_0`** for both K and V (Walsh-Hadamard rotated), using the fast WMMA prompt attention kernel. Compared against `int8`, `q4_0` saves **~2.6 GiB per GPU** with practically **zero prefill regression** (7420–7830 vs 7520–8030 tok/s) and identical recall (40/40 codes).
