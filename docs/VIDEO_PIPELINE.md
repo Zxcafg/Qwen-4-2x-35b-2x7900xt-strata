@@ -106,8 +106,8 @@ Each row shows a real filtering decision made by Stage 2 on [youtu.be/ISvT4Yp5dS
 
 ![10-Minute Synthetic Chalkboard — 28 Kept Frames](assets/video_examples/board_10min_kept.jpg)
 
-#### 3. Full `13:07` YouTube Video — All 6 Contact Sheets (Stage 1 Candidates: `272` of `1,575` Scanned at 2 fps)
-Every single minute of [youtu.be/ISvT4Yp5dSg](https://youtu.be/ISvT4Yp5dSg) shown as **Stage 1 + `SETTLED` candidate frames** (`272` out of `1,575` scanned at 2 fps) — **before** Stage 2 drops the 16 remaining cross-fade/transition frames shown in Section 1 above (`removed_sheet1` & `removed_sheet2`, such as `00:43.0` and `00:53.0`). After Stage 2 removes those 16 transition frames, **`256` clean frames** are sent to Qwen across free `/slots`:
+#### 3. Full `13:07` YouTube Video — Final `256` Clean Kept Frames (After Stage 2 Transition Removal)
+Every single minute of [youtu.be/ISvT4Yp5dSg](https://youtu.be/ISvT4Yp5dSg) **after** Stage 2 removed the 16 cross-fade/transition frames shown in Section 1 above (`removed_sheet1` & `removed_sheet2`). Out of **1,575** frames scanned at 2 fps, Stage 1 selected `272` candidates and Stage 2 delivered these **`256` clean frames** to Qwen across free `/slots`:
 
 **Sheet 1 of 6:**
 
