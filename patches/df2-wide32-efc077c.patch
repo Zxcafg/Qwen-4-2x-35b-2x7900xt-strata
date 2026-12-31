@@ -1,0 +1,1042 @@
+diff --git a/engine/src/core/dflash2.cpp b/engine/src/core/dflash2.cpp
+index 9ba4abe..fa67a65 100644
+--- a/engine/src/core/dflash2.cpp
++++ b/engine/src/core/dflash2.cpp
+@@ -886,6 +886,21 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
+         err = "dflash2: token outside the target vocabulary in the draft subset";
+         return false;
+     }
++    // Two copies of the same pack: keep the pruned head only until the second device has bound.
++    static thread_local std::vector<uint8_t> host_head;
++    static thread_local std::vector<int32_t> host_vocab;
++    const bool mirror = std::getenv("STRATA_DF2_DUAL") && std::string(std::getenv("STRATA_DF2_DUAL"))=="1";
++    if (mirror && head_device>=0 && head_device!=device_) {
++        const size_t bytes = vocab.size() * row_bytes;
++        if (!bytes || host_head.size()!=bytes || host_vocab!=vocab) {err="DF2 mirror: vocabulary mismatch"; return false;}
++        if (cudaMalloc((void**)&dhead_,bytes)!=cudaSuccess ||
++            cudaMemcpy(dhead_,host_head.data(),bytes,cudaMemcpyHostToDevice)!=cudaSuccess) {
++            err="DF2 mirror: head upload failed"; return false;
++        }
++        vram_+=bytes; hw=dhead_; head_rows=(int64_t)vocab.size();
++        std::vector<uint8_t>().swap(host_head); std::vector<int32_t>().swap(host_vocab);
++        std::fprintf(stderr,"dual DF2: mirrored %zu bytes via host on GPU%d\n",bytes,device_);
++    } else
+     if (!vocab.empty() && shared_.rows != nullptr && !std::getenv("STRATA_DF2_SHARE_HEAD_OFF") && shared_.type == head->type() &&
+         shared_.n == (int64_t) vocab.size() && shared_.vocab_host != nullptr && *shared_.vocab_host == vocab && shared_.vocab_dev != nullptr) {
+         // DF-05: the MTP drafter gathered these very rows (same vocabulary ids in the same order, the main head's own layout and type): use them
+@@ -950,6 +965,12 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
+         hw = dhead_;
+         head_rows = (int64_t) vocab.size();
+     }
++    if (mirror && head_device<0 && !vocab.empty()) {
++        host_vocab=vocab; host_head.resize(vocab.size()*row_bytes);
++        if(cudaMemcpy(host_head.data(),hw,host_head.size(),cudaMemcpyDeviceToHost)!=cudaSuccess) {
++            err="DF2 mirror: head download failed"; return false;
++        }
++    }
+     int eff_head_type = head->type();
+     int64_t eff_row_bytes = row_bytes;
+ #ifdef STRATA_DF2_Q4_HEAD
+@@ -1431,20 +1452,30 @@ bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err)
+ }
+ 
+ bool Dflash2Drafter::copy_state_from(Dflash2Drafter& src, std::string& err) {
+-    if (src.device_ != device_ || src.L_ != L_ || src.N_ != N_ || src.NKV_ != NKV_ || src.taps_ != taps_ || src.ring_bf16_ != ring_bf16_) { err = "dflash2: the two drafters are not alike"; return false; }
++    if (src.HD_ != HD_ || src.L_ != L_ || src.N_ != N_ || src.NKV_ != NKV_ || src.taps_ != taps_ || src.ring_bf16_ != ring_bf16_) { err = "dflash2: the two drafters are not alike"; return false; }
+ #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+     src.spec_ctx_cancel();
+     spec_ctx_cancel();
+ #endif
+     if (!src.context_wait(err) || !context_wait(err)) return false;
+     const OnDevice on_device(device_);
+-    if (cudaStreamSynchronize(src.cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) { err = "dflash2: sync before a state copy"; return false; }
+-    const size_t ring_bytes = (size_t) kRing * (size_t) NKV_ * (size_t) HD_ * (ring_bf16_ ? sizeof(uint16_t) : sizeof(float));
++    { const OnDevice source(src.device_);
++      if (cudaStreamSynchronize(src.cs_) != cudaSuccess) { err = "df2: sync source"; return false; } }
++    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = "df2: sync destination"; return false; }
++    const size_t ring_bytes = (size_t) kRing * NKV_ * HD_ * (ring_bf16_ ? sizeof(uint16_t) : sizeof(float));
++    const bool remote = device_ != src.device_;
++    std::vector<unsigned char> host(remote ? std::max(ring_bytes, (size_t) kRing * 8) : 0);
++    auto copy = [&](void* to, const void* from, size_t n) {
++        if (!remote) return cudaMemcpyAsync(to, from, n, cudaMemcpyDeviceToDevice, cs_) == cudaSuccess;
++        { const OnDevice source(src.device_);
++          if (cudaMemcpy(host.data(), from, n, cudaMemcpyDeviceToHost) != cudaSuccess) return false; }
++        return cudaMemcpy(to, host.data(), n, cudaMemcpyHostToDevice) == cudaSuccess;
++    };
+     for (int l = 0; l < L_; ++l)
+-        if (cudaMemcpyAsync(kring_[l], src.kring_[l], ring_bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
+-            cudaMemcpyAsync(vring_[l], src.vring_[l], ring_bytes, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) { err = "dflash2: ring copy"; return false; }
+-    if (cudaMemcpyAsync(tag_, src.tag_, (size_t) kRing * 8, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) { err = "dflash2: tag copy"; return false; }
+-    if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2: state copy: ") + cudaGetErrorString(cudaGetLastError()); return false; }
++        if (!copy(kring_[l], src.kring_[l], ring_bytes) || !copy(vring_[l], src.vring_[l], ring_bytes)) {
++            err = "dflash2: ring copy"; return false;
++        }
++    if (!copy(tag_, src.tag_, (size_t) kRing * 8) || cudaStreamSynchronize(cs_) != cudaSuccess) { err = "dflash2: tag copy"; return false; }
+     clear_deferred();
+     copy_log_state_from(src);   // history, the log (shared copy-on-write), the tag shadow, the epoch, ring_hi_ and have_ctx_
+     return true;
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index a191431..f28430b 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -8426,7 +8426,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string&
+ #endif
+     for (SessionState* x : slots) {
+         if (x == nullptr || x->layer_lo != ss_->layer_lo || x->layer_hi != ss_->layer_hi ||
+-            x->max_cells != ss_->max_cells || x->gdn_ord0 != ss_->gdn_ord0 || x->qsa_ord0 != ss_->qsa_ord0) {
++            x->max_cells > ss_->max_cells || x->gdn_ord0 != ss_->gdn_ord0 || x->qsa_ord0 != ss_->qsa_ord0) {
+             err = "verify: a slot's session is not carved like the stage's own (layer range, context)";
+             return false;
+         }
+diff --git a/engine/src/kernels/cuda/qsa_prompt_attn.cu b/engine/src/kernels/cuda/qsa_prompt_attn.cu
+index e4f318f..7aa4a03 100644
+--- a/engine/src/kernels/cuda/qsa_prompt_attn.cu
++++ b/engine/src/kernels/cuda/qsa_prompt_attn.cu
+@@ -6245,6 +6245,416 @@ void pa_launch(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& p
+ #undef STRATA_PA_L
+ }
+ 
++template <int R, int VS = WVS>
++struct alignas(16) LocalQ4Smem {
++    float part[4][R][WCH + 1];   // q.k per dim group
++    float p[R][WCH + 1];
++    float vs[4][WCH];            // V scale per (group, cell)
++    float vs2[4][WCH];           // q4_0 V: the scale of the group's upper 32 dims
++    int valid[WCH];              // the cell has a resident pool row
++    uint8_t v[4][WCH][VS];       // per wave: the chunk's V codes of its group, one row per cell
++    float qmax[4];
++    float alpha[16];
++    float lsum[16];
++    float mrow[16];
++};
++// q4_0 rows (kv_q4.hpp): 8 blocks of 18 bytes, fp16 scale + 16 bytes; element j in the low nibble of byte j, j + 16 in the
++// high one, value = (nibble - 8) * scale: exact int8 codes, so the int8 matrix path computes the same numbers.
++__device__ __forceinline__ const uint16_t* q4_blk(const void* pool, long long row, int b) {
++    return reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(pool) + row * 144 + b * 18);
++}
++__device__ __forceinline__ void q4_codes(const uint16_t* blk, uint32_t lo[4], uint32_t hi[4]) {
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        const uint32_t w = (uint32_t) __ldg(blk + 1 + 2 * j) | ((uint32_t) __ldg(blk + 2 + 2 * j) << 16);
++        lo[j] = (((w & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
++        hi[j] = ((((w >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
++    }
++}
++
++template <bool SPLIT, bool GATE, bool RPF, int TR, int KV = 0>
++__device__ __forceinline__ void local_q4_wmma_body(const float* __restrict__ q, QsaAttnPools p,
++                                                                   const int32_t* __restrict__ ids,
++                                                                   const int32_t* __restrict__ steps, int n_kv_heads,
++                                                                   int page_size, float scale_log2,
++                                                                   float* __restrict__ attn, int cap,
++                                                                   const float* __restrict__ qf,
++                                                                   uint16_t* __restrict__ o16, int64_t ld16) {
++#if STRATA_PA_WMMA
++    __shared__ LocalQ4Smem<TR ? G : 16, TR >= 2 ? 72 : WVS> S;
++    const int qi = blockIdx.x, kvh = blockIdx.y;
++    const int n_head = n_kv_heads * G;
++    q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
++    attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
++    ids += (size_t) qi * cap;
++    const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
++    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
++    const int col = lane & 15, half = lane >> 4;   // fragment column / k half
++    const int dim0 = warp * 64;
++
++    float qm = 0.0f;
++    for (int i = t; i < G * HD; i += THREADS) qm = fmaxf(qm, fabsf(q[i]));
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
++    if (lane == 0) S.qmax[warp] = qm;
++    if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; }
++    __syncthreads();
++    qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
++    int qe = 0;
++    if (qm > 0.0f) frexpf(qm, &qe);
++    const float qup = ldexpf(1.0f, 14 - qe), qdown = ldexpf(scale_log2, qe - 14);
++    // q A fragments of this wave's 64 dims: row = col (heads 12..15 zero), k = dim0 + kk*16 + PA_KOFF(half) + i
++    wh8 qh[4], ql[4];
++#pragma unroll
++    for (int kk = 0; kk < 4; ++kk) {
++        float x[PA_KL];
++        if (col < G) {
++            const float4* src = reinterpret_cast<const float4*>(q + (size_t) col * HD + dim0 + kk * 16 + PA_KOFF(half));
++#pragma unroll
++            for (int j = 0; j < PA_KL / 4; ++j) {
++                const float4 a = src[j];
++                x[4 * j] = a.x; x[4 * j + 1] = a.y; x[4 * j + 2] = a.z; x[4 * j + 3] = a.w;
++            }
++        } else {
++#pragma unroll
++            for (int i = 0; i < PA_KL; ++i) x[i] = 0.0f;
++        }
++#pragma unroll
++        for (int i = 0; i < PA_KL; ++i) {
++            const float v = x[i] * qup;
++            const _Float16 hi = (_Float16) v;
++            qh[kk][i] = hi;
++            ql[kk][i] = (_Float16) (v - (float) hi);
++        }
++    }
++
++    wf8 acc[4];
++#pragma unroll
++    for (int j = 0; j < 4; ++j) acc[j] = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
++
++    const int n_chunks = (n + WCH - 1) / WCH;
++    // chunk ci's cell for this lane (lane = cell index): its pool row, or -1 (past the selection, or a block the KV
++    // streaming left non-resident: masked as in the decode kernel)
++    auto row_of = [&](int ci) -> long long {
++        const int c0 = ci * WCH;
++        long long r = -1;
++        if (c0 + lane < n) {
++            const int cell = __ldg(ids + c0 + lane);
++            const long long page = (long long) __ldg(p.page_table + cell / page_size);
++            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
++        }
++        return r;
++    };
++    // a chunk's global reads: this wave's V slice (64 bytes of each row) and V scale, and the K fragments (8 or 16
++    // consecutive codes per lane) and K scales of its two 16-cell tiles
++    struct Chunk {
++        long long row;
++        uint4 v[4];
++        float vsc, vsc2, ksc[2], ksc2[2];
++        uint32_t kx[2][4][PA_KL / 4];
++    };
++    auto fetch = [&](long long row, Chunk& d) {
++        d.row = row;
++        d.v[0] = d.v[1] = d.v[2] = d.v[3] = make_uint4(0, 0, 0, 0);
++        d.vsc = d.vsc2 = 0.0f;
++        if constexpr (KV == 0) {
++        if (row >= 0) {
++            const uint4* src = reinterpret_cast<const uint4*>(p.v_q + row * HD + dim0);
++            d.v[0] = __ldg(src); d.v[1] = __ldg(src + 1); d.v[2] = __ldg(src + 2); d.v[3] = __ldg(src + 3);
++            d.vsc = __half2float(__ushort_as_half(__ldg(p.v_scale + row * (HD / KV_Q8_GROUP) + warp)));
++        }
++        } else {
++            if (row >= 0) {
++#pragma unroll
++                for (int h = 0; h < 2; ++h) {
++                    const uint16_t* blk = q4_blk(p.v_q4, row, warp * 2 + h);
++                    uint32_t lo[4], hi[4];
++                    q4_codes(blk, lo, hi);
++                    d.v[2 * h] = make_uint4(lo[0], lo[1], lo[2], lo[3]);
++                    d.v[2 * h + 1] = make_uint4(hi[0], hi[1], hi[2], hi[3]);
++                    (h ? d.vsc2 : d.vsc) = __half2float(__ushort_as_half(__ldg(blk)));
++                }
++            }
++        }
++#pragma unroll
++        for (int nt = 0; nt < 2; ++nt) {
++            const long long rr = __shfl(row, nt * 16 + col);
++            if constexpr (KV != 4) {
++            d.ksc[nt] = 0.0f;
++            if (rr >= 0) d.ksc[nt] = __half2float(__ushort_as_half(__ldg(p.k_scale + rr * (HD / KV_Q8_GROUP) + warp)));
++#pragma unroll
++            for (int kk = 0; kk < 4; ++kk) {
++#pragma unroll
++                for (int i = 0; i < PA_KL / 4; ++i) d.kx[nt][kk][i] = 0;
++                if (rr >= 0) {
++                    const uint32_t* src = reinterpret_cast<const uint32_t*>(p.k_q + rr * HD + dim0 + kk * 16 + PA_KOFF(half));
++#if STRATA_PA_GFX11
++                    const uint4 v = __ldg(reinterpret_cast<const uint4*>(src));
++                    d.kx[nt][kk][0] = v.x; d.kx[nt][kk][1] = v.y; d.kx[nt][kk][2] = v.z; d.kx[nt][kk][3] = v.w;
++#else
++                    const uint2 v = __ldg(reinterpret_cast<const uint2*>(src));
++                    d.kx[nt][kk][0] = v.x; d.kx[nt][kk][1] = v.y;
++#endif
++                }
++            }
++            } else {
++                d.ksc[nt] = d.ksc2[nt] = 0.0f;
++#pragma unroll
++                for (int kk = 0; kk < 4; ++kk)
++#pragma unroll
++                    for (int i = 0; i < PA_KL / 4; ++i) d.kx[nt][kk][i] = 0;
++                if (rr >= 0) {
++#pragma unroll
++                    for (int h = 0; h < 2; ++h) {
++                        const uint16_t* blk = q4_blk(p.k_q4, rr, warp * 2 + h);
++                        uint32_t lo[4], hi[4];
++                        q4_codes(blk, lo, hi);
++#pragma unroll
++                        for (int i = 0; i < PA_KL / 4; ++i) {
++                            d.kx[nt][2 * h][i] = lo[PA_KOFF(half) / 4 + i];
++                            d.kx[nt][2 * h + 1][i] = hi[PA_KOFF(half) / 4 + i];
++                        }
++                        (h ? d.ksc2[nt] : d.ksc[nt]) = __half2float(__ushort_as_half(__ldg(blk)));
++                    }
++                }
++            }
++        }
++    };
++    auto chunk = [&](const Chunk& cd) {
++        // stage this wave's V slice and scale
++        {
++            if constexpr (TR >= 2) {   // 72-byte rows (8-byte aligned): 1,024 bytes less LDS a block
++                uint2* dst = reinterpret_cast<uint2*>(&S.v[warp][lane][0]);
++                dst[0] = make_uint2(cd.v[0].x, cd.v[0].y); dst[1] = make_uint2(cd.v[0].z, cd.v[0].w);
++                dst[2] = make_uint2(cd.v[1].x, cd.v[1].y); dst[3] = make_uint2(cd.v[1].z, cd.v[1].w);
++                dst[4] = make_uint2(cd.v[2].x, cd.v[2].y); dst[5] = make_uint2(cd.v[2].z, cd.v[2].w);
++                dst[6] = make_uint2(cd.v[3].x, cd.v[3].y); dst[7] = make_uint2(cd.v[3].z, cd.v[3].w);
++            } else {
++                uint4* dst = reinterpret_cast<uint4*>(&S.v[warp][lane][0]);
++                dst[0] = cd.v[0]; dst[1] = cd.v[1]; dst[2] = cd.v[2]; dst[3] = cd.v[3];
++            }
++            S.vs[warp][lane] = cd.vsc;
++            if constexpr (KV != 0) S.vs2[warp][lane] = cd.vsc2;
++            if (warp == 0) S.valid[lane] = cd.row >= 0;
++        }
++        // q.k over this wave's 64 dims for two 16-cell tiles, times the cell's K scale for this group
++#pragma unroll
++        for (int nt = 0; nt < 2; ++nt) {
++            wf8 s = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
++            wf8 s0 = s;   // q4_0 K: the lower 32 dims, already times their scale
++#pragma unroll
++            for (int kk = 0; kk < 4; ++kk) {
++                const wh8 b = i8_to_h(cd.kx[nt][kk]);
++                s = wmma_f16(qh[kk], b, s);
++                if constexpr (SPLIT) s = wmma_f16(ql[kk], b, s);
++                if constexpr (KV == 4) {
++                    if (kk == 1) {
++#pragma unroll
++                        for (int i = 0; i < 8; ++i) { s0[i] = s[i] * cd.ksc[nt]; s[i] = 0.0f; }
++                    }
++                }
++            }
++            // the WMMA needs the whole wave: pin s here, so a store guard that only one half of the wave passes
++            // (G <= 8: rows 8..15 are all padding) cannot pull the WMMAs into that branch
++#pragma unroll
++            for (int i = 0; i < 8; ++i) asm volatile("" : "+v"(s[i]));
++#pragma unroll
++            for (int i = 0; i < 8; ++i) if (!TR || PA_ROW(i, half) < G) S.part[warp][PA_ROW(i, half)][nt * 16 + col] = KV == 4 ? s0[i] + s[i] * cd.ksc2[nt] : s[i] * cd.ksc[nt];
++        }
++        __syncthreads();
++        // online softmax over the four groups' sum (fixed order): row t/8, 4 cells per thread
++        if (!TR || t < G * 8) {   // (TR: the 4th wave has only the padding rows 12..15 and skips: a whole wave, so the shuffles stay uniform)
++            const int r = t >> 3, sub = t & 7;
++            float x[4], mx = -INFINITY;
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const int c = sub * 4 + j;
++                // past the selection, or a masked cell (non-resident page, as in the decode kernel): no weight
++                x[j] = S.valid[c] ? (((S.part[0][r][c] + S.part[1][r][c]) + S.part[2][r][c]) + S.part[3][r][c]) * qdown
++                                  : -INFINITY;
++                mx = fmaxf(mx, x[j]);
++            }
++#pragma unroll
++            for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
++            const float m_old = S.mrow[r];
++            const float m_new = fmaxf(m_old, mx);
++            float sum = 0.0f;
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const float e = x[j] == -INFINITY ? 0.0f : exp2f(x[j] - m_new);
++                S.p[r][sub * 4 + j] = e;
++                sum += e;
++            }
++#pragma unroll
++            for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
++            if (sub == 0) {
++                const float a = m_old == -INFINITY ? 0.0f : exp2f(m_old - m_new);
++                S.alpha[r] = a;
++                S.lsum[r] = fmaf(S.lsum[r], a, sum);
++                S.mrow[r] = m_new;
++            }
++        }
++        __syncthreads();
++        // p.v over this wave's 64 dims: 4 tiles of 16 dims, 2 k-steps of 16 cells
++        {
++            float vmax = fabsf(S.vs[warp][lane]);   // q4_0 scales may be negative
++            if constexpr (KV != 0) vmax = fmaxf(vmax, fabsf(S.vs2[warp][lane]));
++#pragma unroll
++            for (int o = 16; o > 0; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
++            const float vup = vmax > 0.0f ? 16384.0f / vmax : 0.0f, vdown = vmax * (1.0f / 16384.0f);
++            wf8 tmp[4];
++#pragma unroll
++            for (int j = 0; j < 4; ++j) tmp[j] = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
++#pragma unroll
++            for (int ks = 0; ks < 2; ++ks) {
++                const int cb = ks * 16 + PA_KOFF(half);   // this lane's PA_KL cells
++                wh8 ah, al, ah2, al2;
++#pragma unroll
++                for (int i = 0; i < PA_KL; ++i) {
++                    const float pv = (!TR || col < G ? S.p[col][cb + i] : 0.0f) * (S.vs[warp][cb + i] * vup);
++                    const _Float16 hi = (_Float16) pv;
++                    ah[i] = hi;
++                    al[i] = (_Float16) (pv - (float) hi);
++                    if constexpr (KV != 0) {
++                        const float pv2 = (!TR || col < G ? S.p[col][cb + i] : 0.0f) * (S.vs2[warp][cb + i] * vup);
++                        const _Float16 hi2 = (_Float16) pv2;
++                        ah2[i] = hi2;
++                        al2[i] = (_Float16) (pv2 - (float) hi2);
++                    }
++                }
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    const int d = j * 16 + col;
++                    wh8 b;
++#pragma unroll
++                    for (int i = 0; i < PA_KL; ++i) b[i] = (_Float16) (int) (int8_t) S.v[warp][cb + i][d];
++                    if (KV != 0 && j >= 2) {
++                        tmp[j] = wmma_f16(ah2, b, tmp[j]);
++                        if constexpr (SPLIT) tmp[j] = wmma_f16(al2, b, tmp[j]);
++                    } else {
++                        tmp[j] = wmma_f16(ah, b, tmp[j]);
++                        if constexpr (SPLIT) tmp[j] = wmma_f16(al, b, tmp[j]);
++                    }
++                }
++            }
++            float a[8];
++#pragma unroll
++            for (int i = 0; i < 8; ++i) a[i] = S.alpha[PA_ROW(i, half)];
++#pragma unroll
++            for (int j = 0; j < 4; ++j)
++#pragma unroll
++                for (int i = 0; i < 8; ++i) acc[j][i] = fmaf(acc[j][i], a[i], tmp[j][i] * vdown);
++        }
++        // no barrier here: `v`/`vs` are this wave's own, and `p`/`alpha`/`valid` are rewritten only after the next
++        // chunk's first barrier (which every wave reaches after its p.v)
++    };
++    // all of a chunk's reads are issued before its compute (they were interleaved with the q.k WMMAs and the V
++    // staging): 32K context, 2,048 queries, gfx1151, STRATA_PA_FAST=1: 12.49 -> 11.27 ms; the same bits
++    if constexpr (RPF) {
++        long long nrow = n_chunks > 0 ? row_of(0) : -1;
++        for (int ci = 0; ci < n_chunks; ++ci) {
++            Chunk d;
++            fetch(nrow, d);
++            if (ci + 1 < n_chunks) nrow = row_of(ci + 1);
++            chunk(d);
++        }
++    } else {
++        for (int ci = 0; ci < n_chunks; ++ci) {
++            Chunk d;
++            fetch(row_of(ci), d);
++            chunk(d);
++        }
++    }
++    float inv[8];
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++        const float l = S.lsum[PA_ROW(i, half)];
++        inv[i] = l > 0.0f ? 1.0f / l : 0.0f;
++    }
++#pragma unroll
++    for (int j = 0; j < 4; ++j)
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const int row = PA_ROW(i, half);
++            if (row < G) {
++                if constexpr (GATE) {
++                    const int h = kvh * G + row, d = dim0 + j * 16 + col;
++                    const float a = acc[j][i] * inv[i];
++                    o16[(size_t) qi * ld16 + (size_t) h * HD + d] =
++                        __half_as_ushort(__float2half_rn(a * (1.0f / (1.0f + expf(-qf[(size_t) qi * n_head * 2 * HD + (size_t) h * 2 * HD + HD + d])))));
++                } else {
++                    attn[(size_t) row * HD + dim0 + j * 16 + col] = acc[j][i] * inv[i];
++                }
++            }
++        }
++#else
++    __builtin_trap();
++#endif
++}
++template <bool SPLIT, bool GATE = false, bool RPF = false, int TR = 0, int KV = 0>
++__global__ void __launch_bounds__(THREADS) local_q4_wmma_kernel(const float* __restrict__ q, QsaAttnPools p,
++                                                                   const int32_t* __restrict__ ids,
++                                                                   const int32_t* __restrict__ steps, int n_kv_heads,
++                                                                   int page_size, float scale_log2,
++                                                                   float* __restrict__ attn, int cap,
++                                                                   const float* __restrict__ qf = nullptr,
++                                                                   uint16_t* __restrict__ o16 = nullptr, int64_t ld16 = 0) {
++    local_q4_wmma_body<SPLIT, GATE, RPF, TR, KV>(q, p, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16);
++}
++
++template <bool SPLIT, bool GATE>
++void local_q4_launch(dim3 grid, cudaStream_t st, const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
++               int n_kv_heads, int page_size, float scale_log2, float* attn, int cap, const float* qf, uint16_t* o16, int64_t ld16) {
++    static const int trim = [] { const char* e = std::getenv("STRATA_PA_TRIM"); return e != nullptr && e[0] != '\0' ? std::atoi(e) : PA_TRIM_DEFAULT; }();
++    static const bool rpf = [] { const char* e = std::getenv("STRATA_PA_RPF"); return !(e != nullptr && e[0] == '0'); }();
++#define STRATA_PA_K(R, T, M) local_q4_wmma_kernel<SPLIT, GATE, R, T, M><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, n_kv_heads, page_size, scale_log2, attn, cap, qf, o16, ld16)
++#define STRATA_PA_L(R, T) do { if (pools.k_q4 != nullptr) STRATA_PA_K(R, T, 4); else if (pools.v_q4 != nullptr) STRATA_PA_K(R, T, 3); else STRATA_PA_K(R, T, 0); } while (0)
++    if (trim >= 2) { if (rpf) STRATA_PA_L(true, 2); else STRATA_PA_L(false, 2); }
++    else if (trim == 1) { if (rpf) STRATA_PA_L(true, 1); else STRATA_PA_L(false, 1); }
++    else { if (rpf) STRATA_PA_L(true, 0); else STRATA_PA_L(false, 0); }
++#undef STRATA_PA_L
++#undef STRATA_PA_K
++}
++
++bool wmma_kv_ok(const QsaAttnPools& p) {   // int8 K/V, q4_0 K/V, or int8 K with q4_0 V
++    if (p.k_q4 != nullptr) return p.v_q4 != nullptr;
++    if (p.k_q == nullptr || p.k_scale == nullptr) return false;
++    return p.v_q4 != nullptr || (p.v_q != nullptr && p.v_scale != nullptr);
++}
++
++bool launch_local_q4(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
++                 const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, const float* gate_qf = nullptr,
++                 uint16_t* gate_o16 = nullptr, int64_t gate_ld = 0) {
++    const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
++    for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
++        const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
++        static const bool fast = [] { const char* e = std::getenv("STRATA_PA_FAST"); return e != nullptr && e[0] == '1'; }();
++        static const int64_t min_t = [] { const char* e = std::getenv("STRATA_PF_SWITCH_MIN_T"); return e ? (int64_t) std::atoll(e) : (int64_t) 0; }();
++        const dim3 grid((unsigned) nb, (unsigned) s.n_head_kv);
++        const float* qq = q + q0 * s.n_head * HD;
++        const int32_t* idq = ids + q0 * cap;
++        const int32_t* stq = steps + q0 * kStepCount;
++        if (gate_qf != nullptr) {   // STRATA_QSA_FUSE_GATE: the gated FP16 image straight from the epilogue (the same SPLIT choice)
++            const float* qfq = gate_qf + (size_t) q0 * s.n_head * 2 * HD;
++            uint16_t* o16q = gate_o16 + (size_t) q0 * gate_ld;
++            if (fast && n_q >= min_t)
++                local_q4_launch<false, true>(grid, st, qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld);
++            else
++                local_q4_launch<true, true>(grid, st, qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, qfq, o16q, gate_ld);
++        } else if (fast && n_q >= min_t)
++            local_q4_launch<false, false>(grid, st, qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap, nullptr, nullptr, 0);
++        else
++            local_q4_launch<true, false>(grid, st, qq, pools, idq, stq, (int) s.n_head_kv, (int) s.page_size, scale_log2, attn + q0 * s.n_head * HD, (int) cap, nullptr, nullptr, 0);
++    }
++    const cudaError_t e = cudaGetLastError();
++    if (e != cudaSuccess) {
++        std::fprintf(stderr, "qsa_prompt_attn_batch (wmma): %s; the FP32 prompt attention runs from here on\n", cudaGetErrorString(e));
++        g_wmma_failed.store(true);
++        return false;
++    }
++    return true;
++}
++
+ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                  const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st, const float* gate_qf = nullptr,
+                  uint16_t* gate_o16 = nullptr, int64_t gate_ld = 0, bool* out_bf16 = nullptr) {
+@@ -7277,6 +7687,11 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
+                                  void* stream, bool* out_bf16) {
+ #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+     if (n_q <= 0 || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
++    if (!qsa_pools_fp8(pools) && pools.k_q4 && pools.v_q4 && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
++        cap > 0 && ids && steps && pools.page_table && hip_wmma_usable(n_q, cap)) {
++        if (out_bf16) *out_bf16 = false;
++        return launch_local_q4(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16);
++    }
+     if (!qsa_pools_fp8(pools) && pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
+         pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
+         cap > 0 && ids && steps && pools.page_table && hip_wmma_usable(n_q, cap))
+@@ -7359,6 +7774,8 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
+     // matrix-core kernel, opt-in (STRATA_HIP_WMMA=1); everything else keeps the old kernel
+     (void) turing; (void) volta;
+     if (s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv && cap > 0 && ids && steps && pools.page_table && hip_wmma_usable(n_q, cap)) {
++        if (!qsa_pools_fp8(pools) && pools.k_q4 && pools.v_q4)
++            return launch_local_q4(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
+         if (!qsa_pools_fp8(pools) && pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
+             pools.k_q4 == nullptr && pools.v_q4 == nullptr)
+             return launch_wmma(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index d273efc..c4a4f58 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -769,6 +769,19 @@ bool pipe_byield_nodrain_env() {
+ // the part's last windows and a window of the last token alone.  A row computes what it computes in any window while
+ // every expert is in VRAM, and row T-1 is the first window's position with its history and its Philox draw, so the
+ // token and the state are the same; the rows before it commit as the prompt windows commit them
++// STRATA_SLOT_CONTEXT=N: batch slots 1.. hold N cells each; slot 0 and the solo session keep --max-context.
++// The server keeps a longer request out of the small slots (and BGEN refuses one).
++// STRATA_BIG_SLOTS=K: slots 0..K-1 keep --max-context, only the rest are small (default 1).
++int slot_big_count() {
++    const char* e = std::getenv("STRATA_BIG_SLOTS");
++    const int k = e != nullptr ? std::atoi(e) : 1;
++    return k > 1 ? k : 1;
++}
++int64_t slot_small_cells(int64_t max_context) {
++    const char* e = std::getenv("STRATA_SLOT_CONTEXT");
++    const long long n = e != nullptr ? std::atoll(e) : 0;
++    return n > 0 && n < max_context ? (int64_t) n : max_context;
++}
+ bool admit_merge_first_env() {
+     static const bool on = [] {
+         const char* v = ::strata::program::RuntimeConfig::value("STRATA_ADMIT_MERGE_FIRST");
+@@ -8608,7 +8621,12 @@ int main(int argc, char** argv) {
+     if (split_ring_mib > 0) strata::prefill::Prefill::set_ring_override(96);
+     if (o.prefill_pipe >= 0.0) strata::prefill::Prefill::set_pipe(o.prefill_pipe);
+     const int64_t split_pf_mib =
+-        (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 + split_ring_mib : 0;
++        (o.prefill_chunk > 0 && !pf_borrow)
++            // STRATA_SPLIT_PF_MIB: the measured size of a stage's own prompt buffers, in place of the 680 MiB per 1024 tokens estimate
++            ? (std::getenv("STRATA_SPLIT_PF_MIB") && std::atoll(std::getenv("STRATA_SPLIT_PF_MIB")) > 0
++                   ? std::atoll(std::getenv("STRATA_SPLIT_PF_MIB"))
++                   : 160 + (o.prefill_chunk * 680) / 1024 + split_ring_mib)
++            : 0;
+     // ---- WHAT A STAGE RESERVES, AND ON WHICH STAGE.  The flat 1 GiB this used to withhold from EVERY stage
+     // after the first was booked "for its windows and the drafter", but the windows measure 75 MiB ("window up
+     // to 6 tokens, 74.1 MiB of device buffers", on every boot) and the drafter is loaded on ONE stage - the
+@@ -10093,6 +10111,8 @@ int main(int argc, char** argv) {
+     // pipelined slot groups run neither --batch-mtp's drafts nor the batch adaptive tier (--adapt-async 1), so when one of
+     // them is asked for and the groups were not given, the default is one group (batch_groups.hpp).  Evaluated again
+     // once the slots that fit are known, and BEFORE the --batch-mtp gate below, which must see the resolved number.
++    const bool pipe_df2 = std::getenv("STRATA_DF2_GROUPS") && std::string(std::getenv("STRATA_DF2_GROUPS"))=="1";
++    if (pipe_df2 && (o.batch!=6 || stages.size()!=1 || (o.batch_groups!=2 && o.batch_groups!=3 && o.batch_groups!=6) || o.draft!="dflash2")) return 1;
+     auto batch_groups_for = [&](bool mtp_on) {
+         strata::program::batch_groups::Input bin;
+         bin.set = o.batch_groups_set;
+@@ -10110,6 +10130,7 @@ int main(int argc, char** argv) {
+                                                                               strata::qwen_defaults_026());
+ #endif
+         { const char* mp = ::strata::program::RuntimeConfig::value("STRATA_PIPED_MTP"); bin.mtp_piped = mp != nullptr && mp[0] != '\0' && mp[0] != '0'; }
++        if (pipe_df2) bin.mtp_piped=true;
+         return strata::program::batch_groups::resolve(bin);
+     };
+     // DFlash2 slot drafts (the default for --draft dflash2 with --batch; STRATA_BATCH_DF2=0 turns them off): every batch slot gets its own drafter (the pack,
+@@ -10187,9 +10208,34 @@ int main(int argc, char** argv) {
+     bool piped_mtp = batch_mtp && !stages.empty() && batch_groups_for(true).mtp_piped;   // (final once the slots that fit are known, below)
+     // STRATA_PIPED_MTP=N: up to N proposals per slot and window (at most --spec - 1); the first always, each further
+     // one while the draft layer is at least --spec-min-p sure of it, as the solo path extends its windows
++    // Each slot still has at most 8 rows. Only the combined DF2 group can use the wide verifier.
++    const int pipe_group_limit = pipe_df2 ? std::min<int>([]{const char* e=std::getenv("STRATA_DF2_GROUP_LIMIT"); int v=(e&&*e)?std::atoi(e):16; return std::clamp(v,8,32);}(), strata::kernels::kVerifyMaxT)
++                                         : (int)strata::kernels::kVerifyNarrowT;
++    // One digit for each live request count, from one to six. Keep the wide
++    // verifier allocated across changes. Never grow individual drafts past seven.
++    const char* df2_plan = pipe_df2 ? std::getenv("STRATA_DF2_BY_LOAD") : nullptr;
++    int by_load[7]={}, df2_depth=0;
++    if (df2_plan) {
++        if (std::strlen(df2_plan)!=6 || o.batch_groups!=2 || pipe_group_limit<16) return 1;
++        for(int i=1;i<=6;++i) {
++            int v=df2_plan[i-1]-'0';
++            if(v<1 || v>7 || (i==6 && 3*(v+1)>pipe_group_limit)) return 1;
++            by_load[i]=v;
++            if(i>1) df2_depth=std::max(df2_depth,v);
++        }
++        std::fprintf(stderr,"DF2 by load %s, group capacity %d rows\n",df2_plan,pipe_group_limit);
++    }
+     int pm_drafts = 0;
+     if (piped_mtp) {
+-        pm_drafts = std::clamp(std::atoi(::strata::program::RuntimeConfig::value("STRATA_PIPED_MTP")), 1,
++        if (pipe_df2) {
++            const char* cap = std::getenv("STRATA_BATCH_DF2_MAXX");
++            int n = cap ? std::atoi(cap) : 1;
++            if(n<1 || n>strata::core::Dflash2Drafter::kDrafts || (1+n)*(6/o.batch_groups)>pipe_group_limit) return 1;
++            if(df2_plan && n!=by_load[6]) return 1;
++            o.spec=df2_plan ? by_load[1]+1 : n+1;
++            o.mtp_max_t=o.spec;
++        }
++        pm_drafts = pipe_df2 ? (df2_plan ? by_load[6] : o.spec-1) : std::clamp(std::atoi(::strata::program::RuntimeConfig::value("STRATA_PIPED_MTP")), 1,
+                                std::max(1, std::min(o.spec - 1, (int) strata::kernels::kVerifyNarrowT - 1)));
+     }
+     // STRATA_PIPED_LOOKUP (opt-in, #5864, off until the two-card measurement: =1 with STRATA_PIPED_MTP and the prompt
+@@ -10221,6 +10267,7 @@ int main(int argc, char** argv) {
+         return strata::program::batch_groups::slot_read_wide_on(::strata::program::RuntimeConfig::value("STRATA_SLOT_READ"), ::strata::program::RuntimeConfig::value("STRATA_SLOT_READ_WIDE"));
+     }();
+     auto pm_group_rows = [&]() -> int {
++        if(df2_plan) return pipe_group_limit;
+         const int gs = o.batch_groups > 1 && o.batch > 0 ? std::max(1, o.batch / o.batch_groups) : std::max(1, o.batch);
+         const int rows = gs * pm_slot_rows();
+         return pm_read_wide && o.batch_groups > 1 && rows < (int) strata::kernels::kVerifyNarrowT
+@@ -10256,7 +10303,7 @@ int main(int argc, char** argv) {
+                                  : (int) strata::kernels::kVerifyNarrowT;   // 0.1.75.1
+         const int plain = std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT));
+         const int group_rows = (piped_mtp && o.batch_groups > 1 && o.batch > 0)
+-            ? std::min<int>(strata::kernels::kVerifyNarrowT, pm_group_rows()) : 0;
++            ? std::min<int>(pipe_group_limit, pm_group_rows()) : 0;
+         return std::max(plain, group_rows);
+     };
+     // The most slots, up to n, whose windows hold at most kVerifyMaxT rows each: n itself up to that, more only as
+@@ -10694,9 +10741,11 @@ int main(int argc, char** argv) {
+             };
+             check_slot_budget(nullptr);
+             for (int b = 0; b < fit; ++b) {
++                const int64_t cells = b < slot_big_count() ? o.max_context : slot_small_cells(o.max_context);
++                const uint64_t slot_bytes = strata::core::session_bytes(g, cells, K, lo, hi, slot_cfg_ptr);
+                 auto u = std::make_unique<strata::core::SessionState>();
+                 void* buf = nullptr;
+-                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi, slot_cfg_ptr) == 0) {
++                if (cudaMalloc(&buf, slot_bytes) != cudaSuccess || strata::core::session_init(g, cells, K, buf, *u, lo, hi, slot_cfg_ptr) == 0) {
+                     strata::core::session_release(*u);
+                     cudaGetLastError();
+                     if (buf != nullptr) cudaFree(buf);
+@@ -10859,12 +10908,12 @@ int main(int argc, char** argv) {
+             why = buf;
+         } else if (sc != nullptr && sc[0] != '\0' && sc[0] != '0') {
+             why = "it does not combine with STRATA_BATCH_SELF_COMMIT (the window would keep its rows itself)";
+-        } else if (batch_df2_wanted) {   // the slots draft with DFlash2 and get no MTP slot drafters (#6160: SELF_COMMIT hid this)
++        } else if (batch_df2_wanted && !pipe_df2) {   // the slots draft with DFlash2 and get no MTP slot drafters (#6160: SELF_COMMIT hid this)
+             why = "the slots draft with DFlash2 (STRATA_BATCH_DF2), which the pipelined groups do not run";
+-        } else if ((o.batch / o.batch_groups) * (1 + pm_drafts) > (int) strata::kernels::kVerifyNarrowT) {
++        } else if ((o.batch / o.batch_groups) * (1 + pm_drafts) > pipe_group_limit) {
+             std::snprintf(buf, sizeof buf, "a group's window would hold %d rows (%d slots x %d), more than %d",
+                           (o.batch / o.batch_groups) * (1 + pm_drafts), o.batch / o.batch_groups, 1 + pm_drafts,
+-                          (int) strata::kernels::kVerifyNarrowT);
++                          pipe_group_limit);
+             why = buf;
+         }
+         if (why != nullptr) {
+@@ -10889,7 +10938,11 @@ int main(int argc, char** argv) {
+     // In particular WDDM can refuse the draft weights after mapping tens of GiB of host pages.
+     strata::core::MtpDrafter mtp;
+ #if defined(STRATA_HAVE_DFLASH2)
+-    strata::core::Dflash2Drafter df2;   // --draft dflash2
++    strata::core::Dflash2Drafter df2, df2_other;
++    const bool dual_df2 = std::getenv("STRATA_DF2_DUAL") && std::string(std::getenv("STRATA_DF2_DUAL")) == "1";
++    auto slot_parent = [&](int b) -> strata::core::Dflash2Drafter& {
++        return dual_df2 && (b % 2 == 0) ? df2_other : df2;
++    };
+     bool use_df2 = false;
+     std::vector<std::unique_ptr<strata::core::Dflash2Drafter>> slot_df2;   // STRATA_BATCH_DF2: one drafter per batch slot (shared pack, own ring)
+     bool batch_df2 = false;             // the slots draft with DFlash2 (set once the slot drafters are allocated)
+@@ -11269,10 +11322,16 @@ int main(int argc, char** argv) {
+                 if (want_lease > 0 && o.batch > want_lease) df2_lease_cap = want_lease;
+                 const int n_df2_alloc = df2_lease_cap > 0 ? df2_lease_cap : o.batch;
+                 std::string e2;
++                if (dual_df2) {
++                    if (stages.size()!=1 || df2_first || n_df2_alloc!=6 || df2_lease_cap>0 ||
++                        !df2_other.load(o.draft_model, strata::core::primary_device(),err)) {
++                        std::fprintf(stderr,"dual DF2 setup failed: %s\n", err.c_str()); return 1;
++                    }
++                }
+                 for (int b = 0; b < n_df2_alloc; ++b) {
+                     auto d = std::make_unique<strata::core::Dflash2Drafter>();
+                     if (green_part.active() && !multi_gpu) d->set_green_ctx(&green_part);
+-                    if (!d->clone_alloc(df2, e2)) {
++                    if (!d->clone_alloc(slot_parent(b), e2)) {
+                         std::fprintf(stderr, "strata generate: STRATA_BATCH_DF2: slot %d drafter: %s%s\n", b, e2.c_str(), vram_free_note().c_str());
+                         return 1;
+                     }
+@@ -17894,7 +17953,7 @@ int main(int argc, char** argv) {
+         const size_t kHistSlots = (size_t) kPenaltyWindowCap *
+             (size_t) (o.lookup_max_t > (int) strata::kernels::kVerifyNarrowT ? strata::kernels::kVerifyLongT
+                       : (strata::program::batch_window_planner::planner_enabled() && stages.empty() && o.batch > 0) ? batch_max_t()
+-                      : o.batch > strata::kernels::kVerifyNarrowT || batch_mtp_wide() ? strata::kernels::kVerifyMaxT : strata::kernels::kVerifyNarrowT);
++                      : pipe_df2 || o.batch > strata::kernels::kVerifyNarrowT || batch_mtp_wide() ? strata::kernels::kVerifyMaxT : strata::kernels::kVerifyNarrowT);
+         int32_t* d_hist = nullptr;
+         std::vector<int32_t> hist_stage(kHistSlots, -1);
+         const int hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
+@@ -18481,10 +18540,17 @@ int main(int argc, char** argv) {
+         };
+         if (batch_df2 && use_df2) {   // the slot drafters bind to the solo drafter's head and embedding and capture their graphs on their own landing
+             const int df2_maxx_env = [] { const char* e = std::getenv("STRATA_BATCH_DF2_MAXX"); return e != nullptr && e[0] != '\0' ? std::max(1, std::atoi(e)) : 99; }();
+-            const int slot_nd = std::max(1, std::min((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1, df2_maxx_env));
++            const int slot_nd = df2_plan ? df2_depth : std::max(1, std::min((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1, df2_maxx_env));
++            if (dual_df2) {
++                df2_other.set_max_drafts(slot_nd);
++                if (!df2_other.bind(wt, &last_st->head, df2_vocab_path(), err, last_st->dev)) {
++                    std::fprintf(stderr,"dual DF2 bind failed: %s\n",err.c_str());return 1;
++                }
++            }
+             for (size_t b = 0; b < slot_df2.size(); ++b) {
+                 auto& d = *slot_df2[b];
+-                if (!d.clone_bind(df2, err)) { std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: slot %zu: %s\n", b, err.c_str()); return 1; }
++                if (!d.clone_bind(slot_parent((int)b), err)) { std::fprintf(stderr, "strata serve: STRATA_BATCH_DF2: slot %zu: %s\n", b, err.c_str()); return 1; }
++                if (dual_df2) std::fprintf(stderr,"dual DF2: slot %zu on CUDA%d\n",b,d.device());
+                 d.set_max_drafts(slot_nd);
+                 if (const char* flag = std::getenv("STRATA_AD102_SHARED_HEAD"); flag && flag[0] == '1' && o.batch == 3 && o.spec == 6 && o.suffix_draft == 0)
+                     d.enable_shared_head();
+@@ -22599,6 +22665,7 @@ int main(int argc, char** argv) {
+         // each image's rows go to its run of <|image_pad|> tokens, whose M-RoPE positions are mtmd's: t = p,
+         // h = p + y, w = p + x, and the text after the image continues at p + max(nx, ny).
+         constexpr int64_t kImagePad = 248056;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
++        constexpr int64_t kVideoPad = 248057;   // <|video_pad|>: native video temporal-pair cells (PLE keeps original token ID)
+         bool mrope_identity = true;
+         std::vector<float> img_rows;
+         std::vector<const float*> row_ptr;
+@@ -25216,7 +25283,7 @@ int main(int argc, char** argv) {
+                 if (v != nullptr && v[0] != '\0') return v[0] != '0';
+                 return strata::core::r9700_q4_active();
+             }();
+-            const bool try_fused_df2 = batch_df2_fused && batch_df2;
++            const bool try_fused_df2 = batch_df2_fused && batch_df2 && !dual_df2;
+             struct PendingSlotDf2 {
+                 int b = -1;
+                 int first = 0;
+@@ -25480,7 +25547,7 @@ int main(int argc, char** argv) {
+                     }
+                 }
+             }
+-            if (df2_launched.size() >= 2 && df2_launched.size() <= 3) {
++            if (!dual_df2 && df2_launched.size() >= 2 && df2_launched.size() <= 3) {
+                 strata::core::Dflash2Drafter* group[3];
+                 for (size_t index = 0; index < df2_launched.size(); ++index) group[index] = slot_df2[df2_launched[index]].get();
+                 if (!strata::core::Dflash2Drafter::shared_head(group, (int)df2_launched.size(), err)) return false;
+@@ -25491,6 +25558,10 @@ int main(int argc, char** argv) {
+                 BSlot& sl = bs[(size_t) b];
+                 auto* dp = df2_for_slot(b);
+                 if (dp == nullptr) continue;
++                if (dual_df2) {
++                    static unsigned long long hit[6] = {};
++                    if (++hit[b] == 1 || hit[b] % 100 == 0) std::fprintf(stderr,"dual DF2: GPU%d slot%d completed %llu\n",dp->device(),b,hit[b]);
++                }
+                 if (!dp->draft_finish(dd, pp, err)) {
+                     std::printf("ERR batch DFlash2 slot %d: %s\n", b, err.c_str());
+                     return false;
+@@ -25822,6 +25893,11 @@ int main(int argc, char** argv) {
+         const int pmtp_group_cap = std::max(pmtp_rows_per_group, piped ? pm_group_rows() : 0);
+         const bool pmtp = piped && piped_mtp && ver.deferred_commit_on() &&
+                           pmtp_group_cap <= batch_max_t();
++        if (pipe_df2 && (!pmtp || !batch_df2 || !dual_df2 || pm_lookup || df2_lease_cap>0)) {
++            std::fprintf(stderr,"DF2 groups unavailable\n"); return 1;
++        }
++        if (pipe_df2) std::fprintf(stderr,"DF2 group rows=%d verifier=%d limit=%d\n",pmtp_rows_per_group,batch_max_t(),pipe_group_limit);
++        if (pipe_df2) std::fprintf(stderr,"DF2 groups active: %dx%d, %d proposals per slot\n",o.batch_groups,GS,pm_drafts);
+         if (piped && batch_mtp && !pmtp)   // #1413: said, not silent
+             std::fprintf(stderr,
+                          "strata generate: WARNING: --batch-groups %d runs the pipelined path, which builds one row per slot: "
+@@ -25888,6 +25964,21 @@ int main(int argc, char** argv) {
+             bool forced = false;
+         };
+         std::vector<PGroup> pg((size_t) (piped ? o.batch_groups : 0));
++        // Snapshot each stage before it reuses tap_dev for the other group.
++        // Pinned host rows stay private to their group until all its drafts have finished.
++        const int dnt = pipe_df2 ? df2.n_taps() : 0;
++        const int dn0 = pipe_df2 ? strata::core::tap_plan::slot0(df2.tap_layers(),
++          o.draft_tap_block ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output,
++          (int)split_at[0],(int)g.n_layers) : 0;
++        const size_t dwidth = (size_t)dnt*g.n_embd;
++        struct GroupTaps {
++            float* rows = nullptr;
++            ~GroupTaps(){if(rows) cudaFreeHost(rows);}
++        } dtaps;
++        if (pipe_df2 && (dnt<=0 || dn0<0 || dn0>dnt || ver.tap_total()!=dnt ||
++            cudaMallocHost((void**)&dtaps.rows,o.batch_groups*pmtp_group_cap*dwidth*sizeof(float))!=cudaSuccess)) return 1;
++        unsigned long long counts[6]={};
++
+         std::vector<int> stage_group((size_t) n_pipe, -1);
+         int64_t pipe_tick = 0, rr = 0;
+         bool pipe_skv_drain = false;
+@@ -25936,6 +26027,20 @@ int main(int argc, char** argv) {
+         // the chain of slot b has landed: its proposals are the slot's next drafts (1), still drafting (0), or an error (-1)
+         auto pmtp_poll_draft = [&](int b, bool wait) -> int {
+             if (!pm_drafting[(size_t) b]) return 1;
++            if (pipe_df2) {
++                auto& d=*slot_df2[b]; const strata::core::OnDevice on(d.device());
++                if (!wait && cudaStreamQuery(d.stream())==cudaErrorNotReady) return 0;
++                int32_t tok[strata::core::Dflash2Drafter::kDrafts]={};
++                float prob[strata::core::Dflash2Drafter::kDrafts]={};
++                if(!d.draft_finish(tok,prob,err)) {std::fprintf(stderr,"DF2 finish: %s\n",err.c_str());return -1;}
++                pm_drafting[b]=0;
++                const int made=df2_plan ? df2_depth : pm_drafts;
++                auto& sl=bs[b]; if ((int)sl.draft.size()<made) return -1;
++                for(int j=0;j<made;j++) sl.draft[j]=tok[j];
++                sl.n_drafts=made; sl.draft_ready=true;
++                if(++counts[b]==1 || counts[b]%100==0) std::fprintf(stderr,"DF2 group GPU%d slot%d completed %llu accepted %lld/%lld\n",d.device(),b,counts[b],(long long)sl.drafts_acc,(long long)sl.drafts_off);
++                return 1;
++            }
+             for (;;) {
+                 const int r = slot_mtp[(size_t) b]->chain_poll(err);
+                 if (r < 0) { std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str()); return -1; }
+@@ -26012,8 +26117,23 @@ int main(int argc, char** argv) {
+             }
+             const int dr = pmtp_poll_draft(b, false);
+             if (dr < 0) return -1;
++            int allowed=pmtp_rows_per_slot-1;
++            if(df2_plan) {
++                int live=0,local=0;
++                for(int i=0;i<6;i++) if(bs[i].active) {
++                    ++live;
++                    if(i/GS==b/GS) ++local;
++                }
++                if(local<1 || live<1 || live>6) return -1;
++                allowed=std::min(by_load[live],pmtp_group_cap/local-1);
++                static thread_local int last_limit[6]={};
++                if(last_limit[b]!=allowed) {
++                    std::fprintf(stderr,"DF2 plan live=%d slot=%d depth=%d\n",live,b,allowed);
++                    last_limit[b]=allowed;
++                }
++            }
+             const int room = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(
+-                pmtp_rows_per_slot - 1, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
++                allowed, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
+                                                           o.max_context - sl.p - 2)));
+             const int nd = dr == 1 && sl.draft_ready ? std::min(sl.n_drafts, room) : 0;
+             if (plk && sl.lk_at != sl.p) {   // asked once a position (this runs every turn of the pump while it waits)
+@@ -26138,6 +26258,7 @@ int main(int argc, char** argv) {
+                 // (a lookup window may have started before the chain behind the window before it had landed; it has by
+                 // now, and it is collected before the rows it read are written again)
+                 if (pmtp_poll_draft(blk.b, true) < 0) return false;
++                if (pipe_df2) continue;
+                 const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) blk.b]->device());
+                 const float* src = vk.final_R_all() + (size_t) blk.f * stride;
+                 if (cudaMemcpyAsync(slot_mtp_rows[(size_t) blk.b].get(), src, (size_t) blk.n * stride * sizeof(float),
+@@ -26273,6 +26394,19 @@ int main(int argc, char** argv) {
+                 // window kept, so the conversation's next turn - read in this slot - finds every cell of the draft
+                 // layer's K/V; not at the context's end, where the chain's step would have no cell)
+                 if (!sl.active && !(slot_read && blk.ended && G.pos[blk.f] + blk.n + 2 <= o.max_context)) continue;
++                if (pipe_df2) {
++                    auto& d=*slot_df2[blk.b];
++                    const strata::core::OnDevice on(d.device());
++                    sl.draft_ready=false;
++                    auto* data=dtaps.rows+((size_t)(&G-pg.data())*pmtp_group_cap+blk.f)*dwidth;
++                    d.note_rows(G.tok+blk.f,blk.keep,G.pos[blk.f]);
++                    if(cudaMemcpyAsync(d.landing(),data,(size_t)blk.keep*dwidth*sizeof(float),cudaMemcpyHostToDevice,d.stream())!=cudaSuccess ||
++                       !d.draft_launch(d.landing(),blk.keep,G.pos[blk.f],sl.x,err)) {
++                        std::fprintf(stderr,"DF2 launch: %s\n",err.c_str()); return false;
++                    }
++                    pm_drafting[blk.b]=1;
++                    continue;
++                }
+                 const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) blk.b]->device());
+                 sl.draft_ready = false;
+                 // row t pairs with the token at the next position: the window's picks, or - prompt rows - the prompt's
+@@ -26481,6 +26615,16 @@ int main(int argc, char** argv) {
+                 if (batch_telemetry_enabled) stage_in_flight.complete(k, Clock::now());
+                 stage_group[(size_t) k] = -1;
+                 PGroup& G = pg[(size_t) gi];
++                if(pipe_df2) {
++                    const strata::core::OnDevice on(vk.device());
++                    const size_t offset=k==0?0:(size_t)dn0*g.n_embd;
++                    const size_t width=k==0?(size_t)dn0*g.n_embd:dwidth-offset;
++                    if(G.S>pmtp_group_cap || (width && (!vk.tapping() || !vk.tap_dev())))return false;
++                    for(int t=0;width && t<G.S;t++)
++                        if(cudaMemcpyAsync(dtaps.rows+((size_t)gi*pmtp_group_cap+t)*dwidth+offset,vk.tap_dev()+t*width,
++                             width*sizeof(float),cudaMemcpyDeviceToHost,vk.stream())!=cudaSuccess) return false;
++                    if(width && cudaStreamSynchronize(vk.stream())!=cudaSuccess) return false;
++                }
+                 if (k + 1 < n_pipe) { G.stage = k + 1; G.since = pipe_tick; continue; }
+                 if (launch_first && G.S <= strata::kernels::kVerifyMaxT) {
+                     // batch_launch reuses the last verifier's result buffers and row metadata.
+@@ -26849,6 +26993,7 @@ int main(int argc, char** argv) {
+                                 read_rows(b, sl.w_rd + (b == wide_b ? sl.w_rd_x : 0));
+                                 continue;
+                             }
++                            if (df2_plan && G.S>=pmtp_group_cap) return false;
+                             G.rows[G.S] = b;
+                             G.tok[G.S] = sl.x;
+                             G.pos[G.S] = sl.p;
+@@ -26858,6 +27003,7 @@ int main(int argc, char** argv) {
+                                 sl.w_n, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
+                                                           o.max_context - sl.p - 2)));
+                             for (int j = 0; j < nd; ++j) {
++                                if (df2_plan && G.S>=pmtp_group_cap) return false;
+                                 G.rows[G.S] = b;
+                                 G.tok[G.S] = sl.w_lk ? sl.lk_tok[(size_t) j] : sl.draft[(size_t) j];
+                                 G.pos[G.S] = sl.p + 1 + j;
+@@ -27946,6 +28092,12 @@ int main(int argc, char** argv) {
+                             (long long) max_new, (long long) o.max_context);
+                 continue;
+             }
++            if (admit_slot >= slot_big_count() && slot_small_cells(o.max_context) < o.max_context &&
++                n + max_new > slot_small_cells(o.max_context) - 32) {
++                std::printf("ERR BGEN: slot %d holds %lld tokens, the request needs %lld\n", admit_slot,
++                            (long long) slot_small_cells(o.max_context), (long long) (n + max_new));
++                continue;
++            }
+             if (geni || !mrope_identity) {
+                 // positions for every cell this request can reach; the identity again for a text request
+                 std::string ve;
+@@ -27987,22 +28139,23 @@ int main(int argc, char** argv) {
+                     int64_t p = 0, i = 0;
+                     size_t k = 0;
+                     while (ve.empty() && i < n) {
+-                        if (ids[(size_t) i] != kImagePad) { put(i, p, p, p); ++p; ++i; continue; }
+-                        if (k >= imgs.size()) { ve = "the prompt has more images than the embeddings file"; break; }
++                        const int64_t pad_id = ids[(size_t) i];
++                        if (pad_id != kImagePad && pad_id != kVideoPad) { put(i, p, p, p); ++p; ++i; continue; }
++                        if (k >= imgs.size()) { ve = "the prompt has more visual groups than the embeddings file"; break; }
+                         const Img& im = imgs[k++];
+-                        {   // what the conversation cache compares: a picture is its grid and its embeddings
+-                            const int64_t grid[3] = {im.n, im.nx, im.ny};
++                        {   // what the conversation cache compares: a visual group is its grid, pad kind, and embeddings
++                            const int64_t grid[4] = {im.n, im.nx, im.ny, pad_id};
+                             uint64_t h = fnv1a(grid, sizeof grid);
+-                            if (req_img_keys.size() == imgs.size())   // #2228: the server's key for picture k
++                            if (req_img_keys.size() == imgs.size())   // #2228: the server's key for visual group k
+                                 h = fnv1a(&req_img_keys[k - 1], sizeof(uint64_t), h);
+                             else
+                                 h = fnv1a(img_rows.data() + im.off, (size_t) im.n * (size_t) g.n_embd * sizeof(float), h);
+                             req_imgs.push_back({i, h});
+                         }
+                         for (int64_t j = 0; j < im.n && ve.empty(); ++j)
+-                            if (i + j >= n || ids[(size_t) (i + j)] != kImagePad)
+-                                ve = "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
+-                                     " rows but fewer <|image_pad|> tokens";
++                            if (i + j >= n || ids[(size_t) (i + j)] != pad_id)
++                                ve = "visual group " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
++                                     " rows but fewer visual pad tokens";
+                         for (int64_t j = 0; j < im.n && ve.empty(); ++j) {
+                             const int64_t y = j / im.nx, x = j % im.nx;
+                             put(i + j, p, p + y, p + x);
+@@ -28011,8 +28164,9 @@ int main(int argc, char** argv) {
+                         i += im.n;
+                         p += std::max(im.nx, im.ny);
+                     }
+-                    if (ve.empty() && k != imgs.size()) ve = "the embeddings file has more images than the prompt";
+-                    if (ve.empty() && n > 0 && ids[(size_t) (n - 1)] == kImagePad) ve = "the prompt cannot end in an image";
++                    if (ve.empty() && k != imgs.size()) ve = "the embeddings file has more visual groups than the prompt";
++                    if (ve.empty() && n > 0 && (ids[(size_t) (n - 1)] == kImagePad || ids[(size_t) (n - 1)] == kVideoPad))
++                        ve = "the prompt cannot end in a visual token";
+                     for (int64_t c = n; ve.empty() && c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
+                 }
+                 tr("positions built", (long long) img_rows.size());
+@@ -31450,12 +31604,16 @@ int main(int argc, char** argv) {
+                     // (--remote-expert-opt works only through a helper cache, so without one it does not count)
+                     s.helper_caches = prefill_src != srcp;
+                     for (int r = 0; r < 3; ++r) s.helper_caches |= o.expert_cache_remote[(size_t) r] > 0;
+-                    s.staged_source = srcp == &src && src.stages_blobs();
++                    const bool conc_force_resident = all_experts_resident && env_on("STRATA_PIPED_CONCURRENT_FORCE");
++                    s.staged_source = !conc_force_resident && srcp == &src && src.stages_blobs();
+                     s.other_source = srcp != &src && srcp != &arena_src;
+                     if (const char* why = strata::program::concurrent_read_off(s)) {
+                         std::fprintf(stderr, "strata batch: STRATA_PIPED_CONCURRENT is off beside %s\n", why);
+                         return false;
+                     }
++                    if (conc_force_resident) {
++                        std::fprintf(stderr, "strata batch: STRATA_PIPED_CONCURRENT_FORCE=1: allowing concurrent read with all_experts_resident\n");
++                    }
+                     return true;
+                 }();
+                 // STRATA_PIPED_CONCURRENT_MIN=N (opt-in, with STRATA_PIPED_CONCURRENT=1): only a read of at least N tokens
+@@ -31825,6 +31983,10 @@ int main(int argc, char** argv) {
+                 }();
+                 const bool pr_on = piped && pr_piece > 0;
+                 auto piece_now = [&]() -> int64_t {
++                    // Lab: keep the prefill pipeline full when decode interleaving is explicitly disabled.
++                    // Opt-in only. Existing slots wait for the full admission, as with pipelined groups.
++                    const char* full_read = ::strata::program::RuntimeConfig::value("STRATA_SPLIT_FULL_READ");
++                    if (!piped && !stages.empty() && decode_share == 0.0 && full_read && full_read[0] == '1') return 0;
+                     return pr_on ? strata::program::piped_read_piece(pr_piece, C)
+                                  : strata::program::batch_read_piece(o.batch > 0, piped, !stages.empty(), batch_on(), C,
+                                                                      yield_chunks);
+diff --git a/engine/src/qwen35/q36_engine.cu b/engine/src/qwen35/q36_engine.cu
+index ac52083..edea2cc 100644
+--- a/engine/src/qwen35/q36_engine.cu
++++ b/engine/src/qwen35/q36_engine.cu
+@@ -4619,6 +4619,7 @@ bool is_eos(int t) { return t == 248044 || t == 248046; }
+ 
+ // ------------------------------------------------------------------------------------------------ pictures
+ constexpr int32_t kImagePad = 248056;   // <|image_pad|>
++constexpr int32_t kVideoPad = 248057;   // <|video_pad|>
+ 
+ uint64_t fnv1a(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
+     const uint8_t* b = (const uint8_t*) p;
+@@ -4673,21 +4674,22 @@ std::string build_images(const std::string& path, const std::vector<int32_t>& id
+     int64_t p = 0, i = 0;
+     size_t k = 0;
+     while (i < n) {
+-        if (ids[(size_t) i] != kImagePad) { put(i, p, p, p); ++p; ++i; continue; }
++        const int32_t pad_id = ids[(size_t) i];
++        if (pad_id != kImagePad && pad_id != kVideoPad) { put(i, p, p, p); ++p; ++i; continue; }
+         if (k >= imgs.size()) return "the prompt has more images than the embeddings file";
+         const Img& im = imgs[k++];
+         uint64_t h;
+-        {   // what the conversation cache compares: a picture is its grid and its key (or its embeddings)
+-            const int64_t grid[3] = {im.n, im.nx, im.ny};
++        {   // what the conversation cache compares: a picture/video pair is its grid, pad kind and key (or embeddings)
++            const int64_t grid[4] = {im.n, im.nx, im.ny, (int64_t) pad_id};
+             h = fnv1a(grid, sizeof grid);
+             if (keys.size() == imgs.size()) h = fnv1a(&keys[k - 1], sizeof(uint64_t), h);
+             else h = fnv1a(r.rows.data() + im.off, (size_t) im.n * (size_t) n_embd * sizeof(float), h);
+         }
+         r.imgs.push_back({i, im.n, h});
+         for (int64_t j = 0; j < im.n; ++j)
+-            if (i + j >= n || ids[(size_t) (i + j)] != kImagePad)
++            if (i + j >= n || ids[(size_t) (i + j)] != pad_id)
+                 return "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
+-                       " rows but fewer <|image_pad|> tokens";
++                       (pad_id == kVideoPad ? " rows but fewer <|video_pad|> tokens" : " rows but fewer <|image_pad|> tokens");
+         for (int64_t j = 0; j < im.n; ++j) {
+             const int64_t y = j / im.nx, x = j % im.nx;
+             put(i + j, p, p + y, p + x);
+@@ -4697,7 +4699,7 @@ std::string build_images(const std::string& path, const std::vector<int32_t>& id
+         p += std::max(im.nx, im.ny);
+     }
+     if (k != imgs.size()) return "the embeddings file has more images than the prompt";
+-    if (n > 0 && ids[(size_t) (n - 1)] == kImagePad) return "the prompt cannot end in an image";
++    if (n > 0 && (ids[(size_t) (n - 1)] == kImagePad || ids[(size_t) (n - 1)] == kVideoPad)) return "the prompt cannot end in an image";
+     r.delta = (int32_t) (p - n);
+     return "";
+ }

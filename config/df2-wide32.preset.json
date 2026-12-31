@@ -1,0 +1,39 @@
+{
+  "env": {
+    "STRATA_BATCH_DF2": "1",
+    "STRATA_BATCH_WIDE_DF2": "1",
+    "STRATA_DF2_MAX_ACTIVE_SLOTS": "6",
+    "STRATA_BATCH_DECODE_SHARE": "0",
+    "STRATA_SPLIT_FULL_READ": "1",
+    "STRATA_DF2_DUAL": "1",
+    "STRATA_PEER_NO_P2P": "1",
+    "STRATA_BATCH_DF2_FUSED": "0",
+    "STRATA_BATCH_SELF_COMMIT": "0",
+    "STRATA_DF2_GROUPS": "1",
+    "STRATA_SLOT_READ": "0",
+    "STRATA_PIPED_LOOKUP": "0",
+    "STRATA_DF2_GROUP_LIMIT": "16",
+    "STRATA_BATCH_DF2_MAXX": "4",
+    "STRATA_BATCH_DF2_CONF": "0.5",
+    "STRATA_SHARED_KV_POOL": "0",
+    "STRATA_P2P_HANDOFF": "0",
+    "STRATA_PIPED_CONCURRENT": "1",
+    "STRATA_PIPED_CONCURRENT_FORCE": "1",
+    "STRATA_PIPED_CONCURRENT_MIN": "4096",
+    "STRATA_SLOT_CONTEXT": "278528"
+  },
+  "options": {
+    "--expert-cache": "5632",
+    "--prefill": "2560",
+    "--prefill-pipe": "3072",
+    "--max-context": "278528",
+    "--kv-resident": "278528",
+    "--vram-reserve-mib": "64",
+    "--draft-conf": "0.35",
+    "--batch-groups": "2"
+  },
+  "user_args": [
+    "--draft-conf",
+    "0.35"
+  ]
+}

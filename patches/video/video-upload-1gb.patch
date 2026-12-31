@@ -1,0 +1,131 @@
+--- a/serve/server.py
++++ b/serve/server.py
+@@ -8068,6 +8068,47 @@
+             self.end_headers()
+             self.wfile.write(body)
+ 
++        def _video_upload(self):
++            """A video file as the request body, kept on disk; the reply names it and a chat request sends that name as its
++            video_url, so a long video is not carried as base64 in every turn.  STRATA_UPLOAD_MAX_MB (1024), files kept a week."""
++            self.body_read = True
++            self.close_connection = True                       # whatever goes wrong below, nothing half-read stays on the line
++            def refuse(code, msg):
++                self._json(code, {"error": {"type": "invalid_request_error", "message": msg}})
++            top = int(os.environ.get("STRATA_UPLOAD_MAX_MB") or 1024) << 20
++            try:
++                length = int(self.headers.get("Content-Length", 0))
++            except ValueError:
++                length = 0
++            if length <= 0:
++                return refuse(400, "send the video file as the body, with Content-Length")
++            if length > top:
++                return refuse(413, f"the video is over {top >> 20} MiB")
++            root = os.path.abspath("strata-uploads")
++            os.makedirs(root, mode=0o700, exist_ok=True)
++            if shutil.disk_usage(root).free < length + (5 << 30):
++                return refuse(507, "not enough free disk for this video")
++            for old in os.scandir(root):
++                if old.is_file() and time.time() - old.stat().st_mtime > 7 * 86400:
++                    os.unlink(old.path)
++            ext = os.path.splitext(unquote(self.path.split("name=", 1)[1].split("&")[0]) if "name=" in self.path else "")[1].lower()
++            dest = os.path.join(root, uuid.uuid4().hex + (ext if ext in (".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi") else ".mp4"))
++            left = length
++            try:
++                with open(dest, "wb") as f:
++                    while left:
++                        chunk = self.rfile.read(min(left, 1 << 20))
++                        if not chunk:
++                            raise OSError("the upload stopped early")
++                        f.write(chunk)
++                        left -= len(chunk)
++            except OSError as e:
++                if os.path.exists(dest):
++                    os.unlink(dest)
++                return refuse(400, f"the upload failed: {e}")
++            self.close_connection = False
++            self._json(200, {"url": dest, "bytes": length})
++
+         def _authorized(self) -> bool:
+             self.key_id = None                             # #5004: which configured key this request came with (None = keyless)
+             if not svc.api_key:
+@@ -8524,6 +8565,9 @@
+             path = V1_V1_ALIASES.get(path, path)         # an Anthropic client given ".../v1" as its base posts /v1/v1/messages
+             if (path.startswith("/v1/") or path == "/completion") and self._foreign_page():
+                 return
++            if path == "/v1/videos/upload":
++                self._video_upload()
++                return
+             if path == "/settings":
+                 self._settings()
+                 return
+--- a/serve/video.py
++++ b/serve/video.py
+@@ -20,7 +20,7 @@
+ 
+ DEFAULT_VIDEO_FPS = float(os.environ.get("STRATA_VIDEO_FPS", "2.0"))
+ DEFAULT_VIDEO_MAX_FRAMES = int(os.environ.get("STRATA_VIDEO_MAX_FRAMES", "32"))
+-VIDEO_URL_MAX = int(os.environ.get("STRATA_VIDEO_MAX_MB", "256")) << 20
++VIDEO_URL_MAX = int(os.environ.get("STRATA_VIDEO_MAX_MB", "1024")) << 20
+ 
+ 
+ @dataclasses.dataclass
+@@ -159,7 +159,7 @@
+             pattern,
+         ]
+         try:
+-            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=180)
++            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=900)
+         except subprocess.CalledProcessError as e:
+             err = (e.stderr or "").strip().splitlines()
+             msg = err[-1] if err else f"ffmpeg exited with status {e.returncode}"
+--- a/serve/web/app.js
++++ b/serve/web/app.js
+@@ -1057,7 +1057,7 @@
+       wrap.className = "msg-images";
+       for (const im of m.images) {
+         const shownSrc = im.url || (StrataHistory.validThumb(im.thumb) ? im.thumb : "");   // a stored preview only when it is one this page makes
+-        if (isVideoUrl(shownSrc)) { const v = document.createElement("video"); v.src = shownSrc; v.controls = true; v.muted = true; v.style.maxWidth = "320px"; wrap.appendChild(v); }
++        if (isVideoUrl(shownSrc)) { const v = document.createElement("video"); v.src = videoPreview.get(shownSrc) || shownSrc; v.controls = true; v.muted = true; v.style.maxWidth = "320px"; wrap.appendChild(v); }
+         else if (shownSrc) { const img = document.createElement("img"); img.src = shownSrc; img.alt = im.name || tr("chat.image", "image"); wrap.appendChild(img); }  // the session keeps the original, a reloaded chat shows the small preview
+         else { const c = document.createElement("span"); c.className = "chip"; c.innerHTML = icon("image", "st-icon st-icon--sm"); c.append(im.name || tr("chat.image", "image")); wrap.appendChild(c); }
+       }
+@@ -1616,20 +1616,29 @@
+ // history.js (StrataHistory.makeThumb, #5998 review): it never rejects and nothing waits for it, so a picture the browser cannot draw keeps its original.
+ const thumbDeps = {makeImage: () => new Image(), makeCanvas: () => document.createElement("canvas")};
+ 
+-const MAX_VIDEO_FILE = 100e6;
+-const isVideoUrl = (u) => typeof u === "string" && u.startsWith("data:video/");
++const MAX_VIDEO_FILE = 1e9;
++// a video goes to the server once, as a file; messages then carry only its name there (base64 in the request stops near 400 MB)
++const videoPreview = new Map();
++const isVideoUrl = (u) => typeof u === "string" && (u.startsWith("data:video/") || u.includes("/strata-uploads/"));
++async function addVideo(f) {
++  toast("info", tr("file.uploading", "Uploading video"), f.name);
++  try {
++    const h = headers(false);
++    h["Content-Type"] = f.type || "video/mp4";
++    const r = await fetch("v1/videos/upload?name=" + encodeURIComponent(f.name), {method: "POST", headers: h, body: f});
++    const j = await r.json();
++    if (!r.ok) throw new Error((j.error && j.error.message) || r.status);
++    videoPreview.set(j.url, URL.createObjectURL(f));
++    attachments.push({kind: "image", name: f.name, url: j.url});
++    renderAttachments();
++  } catch (e) { toast("warn", tr("file.uploadFailed", "Video not attached"), f.name + ": " + e.message); }
++}
+ function addFiles(files) {
+   for (const f of files) {
+     if (f.type.startsWith("video/") || /\.(mp4|m4v|mov|webm|mkv|avi)$/i.test(f.name)) {   // a video travels with the pictures: an entry whose URL is data:video/
+       if (!health.images) { toast("warn", tr("file.picturesOff", "Pictures are off"), tr("file.picturesOffText", "This model can't read pictures. You can still attach text files.")); continue; }
+-      if (f.size > MAX_VIDEO_FILE) { toast("warn", tr("file.big", "File too large"), "Video is over 100 MB: " + f.name); continue; }
+-      const r = new FileReader();
+-      r.onload = () => {
+-        const url = String(r.result).replace(/^data:[^;,]*/, "data:" + (f.type.startsWith("video/") ? f.type : "video/mp4"));
+-        attachments.push({kind: "image", name: f.name, url});
+-        renderAttachments();
+-      };
+-      r.readAsDataURL(f);
++      if (f.size > MAX_VIDEO_FILE) { toast("warn", tr("file.big", "File too large"), "Video is over 1 GB: " + f.name); continue; }
++      addVideo(f);
+       continue;
+     }
+     if (f.type.startsWith("image/")) {

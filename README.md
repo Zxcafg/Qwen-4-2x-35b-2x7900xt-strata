@@ -1,0 +1,112 @@
+# Qwen4-35B-A3B Swift on 2x AMD RX 7900 XT (Strata / Carnelian, ROCm)
+
+Reproducible patch set, build script, configuration preset, and full benchmarks for running **Qwen4-35B-A3B Swift (`UD-IQ4_XS`)** across **2x Radeon RX 7900 XT (20 GB each, `gfx1100`)** on Linux/ROCm — even with the second GPU on a **PCIe 2.0 x4** slot and an **AVX2-only** CPU.
+
+> Owners of **2x RX 7900 XTX (24 GB each)** get the same patches and even more VRAM headroom for context or expert caching.
+
+## Headline Numbers (Measured on 2x RX 7900 XT 20 GB)
+
+| Metric | Baseline (`q4fast`, Q4 KV) | Final (`wide32` + Dual DF2) | Delta |
+|---|---:|---:|---|
+| **Max parallel context** (all experts in VRAM + vision) | 6 x 256k (1.57M) | **6 x 272k (1.63M)** | +16k/slot |
+| **1-session decode** (30k ctx, `--draft-conf 0.35`) | 193.8 tok/s | **203.2 tok/s** | +4.8% |
+| **6-session decode** (30k ctx, `STRATA_BATCH_DF2_CONF=0.5`) | 457.9 tok/s | **620.9 tok/s** (peak **642.2**) | **+35.6%** |
+| **6-session decode at full ~242k ctx** (1.45M tokens) | — | **499.0 tok/s** (81–84/slot) | 60/60 codes |
+| **6-session prefill** (30k ctx) | 7750 tok/s | **8073–8125 tok/s** | +4.8% |
+| **5 writers during 6th prefill (30k)** | 9–17 tok/s (3.7 s stall) | **80–83 tok/s** (**0.55–0.64 s stall**) | **5–9x faster, 6x shorter stall** |
+| **1 writer during 2nd prefill (30k)** | stalled | **21.6 tok/s** (0.51 s stall, 8062 pf) | smooth streaming |
+| **Long video input (12 min, 1080p)** | not supported | **119 s** (72/72 codes, 0.3 s follow-up) | chunked notebook |
+
+All benchmarks preserve `--ssd-experts` and `--ple-io mmap` (zero duplicate 16 GiB expert copy in system RAM, zero `KV streaming`). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for every full table, quality check, and failed experiment.
+
+## Reference Hardware
+
+- **GPUs:** 2x AMD Radeon RX 7900 XT 20 GB (`gfx1100`): GPU0 PCIe 3.0 x16, GPU1 PCIe 2.0 x4 (display runs on a separate card, unused by LLM)
+- **CPU:** Intel Xeon E5-2699 v3 (**AVX2 only**, no AVX-512)
+- **RAM:** 61 GiB DDR4 (only ~14–15 GiB used during serving, ~46–47 GiB free)
+- **Storage:** SATA SSD (PLE/n-gram table memory-mapped with `--ple-io mmap`)
+- **Software:** Ubuntu Linux, ROCm 10.2, Carnelian `efc077c`
+
+## Model, Quantization & Weights
+
+No model weights are modified or distributed in this repository. Use the standard upstream files:
+
+- **Base model:** `unsloth/Qwen4-35B-A3B-GGUF` — Swift heretic **`UD-IQ4_XS`** trunk40 pack (`swift-heretic-IQ4_XS-trunk40.gguf` + `pack/`).
+- **PLE / n-gram table:** `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` (`UD-Q4_K_M` shard 2 of 2), kept on SSD via `--ple-io mmap`.
+- **Speculative drafter:** `DFlash2` `Q8_0` pack (`qwen3.8-flash-next-dflash2.q8.pack`).
+- **Vision projector:** `mmproj-BF16.gguf` (~0.9 GiB, placed on GPU1 via `strata-vision-hip` with `after_engine: true`).
+- **KV cache quantization:** **`q4_0`** for both K and V (Walsh-Hadamard rotated), using the fast WMMA prompt attention kernel. Compared against `int8`, `q4_0` saves **~2.6 GiB per GPU** with practically **zero prefill regression** (7420–7830 vs 7520–8030 tok/s) and identical recall (40/40 codes).
+
+## Quick Start (3 Steps)
+
+1. **Build patched `strata` (portable AVX2 + AVX-512):**
+   ```bash
+   ROCM_PACKAGES=/path/to/rocm-venv/lib/python3.14/site-packages ./scripts/build.sh
+   ```
+   This clones `android-imdad/Carnelian` at `efc077c`, applies `patches/df2-wide32-efc077c.patch`, and builds `strata` with `-DSTRATA_PORTABLE=ON -DSTRATA_WINDOW_MAX_T=32`.
+
+2. **Prepare your profile JSON:**
+   Copy `config/qwen4-6x272k-2x7900xt.example.json` to `qwen4.json`, replace `/path/to/...` with your actual paths and set a real `api_key`.
+   Or apply the preset onto an existing Strata profile:
+   ```bash
+   python3 scripts/apply-preset.py /path/to/base.json config/df2-wide32.preset.json /path/to/build/strata qwen4.json
+   ```
+
+3. **Start the server:**
+   ```bash
+   python3 /path/to/strata/strata.py serve --profile qwen4.json --parallel 6
+   ```
+
+## Summary of Engineering Changes
+
+### 1. Q4_0 KV Cache + Fast WMMA Prompt Attention
+Previously, fast WMMA prompt attention only supported `int8` KV caches, causing `q4_0` KV to fall back to a slow kernel (~5.1–5.4k tok/s prefill). Updating the kernel to unpack `q4_0` blocks into `int8` with per-32-element scales (taking `|scale|` since `q4_0` scales can be negative) restored full prefill speed (**7.4–7.8k tok/s** at 187k–250k) while saving **~2.6 GiB/GPU** over `int8`. That freed enough VRAM to run **6 x 272k** (1.63M total context) with 100% resident experts and vision.
+
+### 2. Dual-GPU DFlash2 + 2x3 Pipelined Groups + Wide Verifier
+- The main Qwen4 trunk is split across two GPUs (`--layer-split 22`): layers 0–21 on GPU0 (5632 expert slots, 8.94 GiB), layers 22–39 on GPU1 (4608 expert slots, 7.31 GiB) — **100% (10,240/10,240) of experts resident in VRAM**.
+- **Two DFlash2 weight replicas** (one per GPU) share weights within each GPU while keeping private K/V rings and draft states per slot (even slots draft on GPU0, odd slots draft on GPU1).
+- **2x3 pipelined groups** (`--batch-groups 2`): each group runs 3 slots together while the other group runs on the opposite GPU (~270 -> ~490 tok/s even before multi-token drafting).
+- Verifier window limit expanded from 8 to **16 rows** (compiled with `STRATA_WINDOW_MAX_T=32`, runtime `STRATA_DF2_GROUP_LIMIT=16`). At 4 drafts per slot, each group uses `3 x (1 + 4) = 15` rows — hitting **618–642 tok/s**. Exceeding 16 rows (5–7 drafts) falls off the fast 16-row kernel path and drops to 460–489 tok/s.
+
+### 3. Split Draft Confidence Threshold (`0.35` solo / `0.5` batch)
+Because the launcher only inspects `--expert-cache 5632` (GPU0) instead of the combined 10,240 resident experts across both GPUs, it auto-selected a conservative `--draft-conf 0.7`. Setting:
+- `--draft-conf 0.35` (via `user_args`, for 1 active session) -> **203.2 tok/s** solo
+- `STRATA_BATCH_DF2_CONF=0.5` (for 2–6 active sessions) -> **620.9 tok/s** avg (**642.2** peak, **+9.8%** vs `0.7`, 13/13 codes)
+
+### 4. Concurrent Prefill + Decode (`STRATA_PIPED_CONCURRENT_FORCE=1`)
+With `--ssd-experts`, the engine normally disables `STRATA_PIPED_CONCURRENT=1` because `src.stages_blobs()` flags the expert source as staged. When `all_experts_resident == true` and the prompt path allocates its own buffers (no cache slot borrowing), disk staging is not touched during prompt reads. Adding opt-in `STRATA_PIPED_CONCURRENT_FORCE=1` unlocks true concurrent prefill + decode:
+- 5 active writers during a 30k prefill jump from **9–17 tok/s** (3.7 s total freeze) to **80–83 tok/s** (**0.55–0.64 s max gap**).
+- 1 active writer during a 30k prefill runs at **21.6 tok/s** (**0.51 s max gap**, 8062 tok/s prefill).
+- Zero crashes, zero memory faults, `0.0 MB from storage` during requests.
+
+### 5. Image & Chunked Long-Video Input
+Patches in `patches/video/` add multimodal image and video support to Strata WebUI and server:
+- **`after_engine: true` (`vision-after-engine-on-video-port.patch`):** mandatory so the main engine allocates its prompt buffers before `strata-vision-hip` claims ~958 MiB on GPU1. Without it, the engine borrows expert cache slots and prefill collapses to ~1.1–1.3k tok/s.
+- **1 GB upload endpoint (`video-upload-1gb.patch`):** `POST /v1/videos/upload` stores video files once and passes only the file path in chat requests (`STRATA_UPLOAD_MAX_MB`, `STRATA_VIDEO_MAX_MB`).
+- **Full-video chunked notebook (`video-full-watch.patch`):**
+  - Videos **<= 1 min:** frames extracted at **2 fps** and sent directly (~6–18 s on GPU1).
+  - Videos **> 1 min:** split into **5-minute chunks** at **1 fps**, scaled down to max **960x540** (preserving aspect ratio). The model watches each chunk, records timestamped notes and a summary into a markdown notebook (`notebooks/<video>.md`), and answers questions from the notebook. (Audio is not processed.)
+  - Measured on a **12-minute 1080p** video with on-screen codes: **72/72 codes captured in 119 s**; follow-up questions in **0.3 s**.
+
+### 6. RDNA3 / Linux Stability & Memory Discipline
+- `GPU_PINNED_MIN_XFER_SIZE=1048576` — workaround for ROCm `illegal memory access` during small pinned transfers (~1/6 crash rate -> 0/18).
+- `STRATA_GDN_CHUNKED=1` — **+4.6–6% prefill**.
+- `STRATA_SPLIT_OVERLAP=1` — **+17% solo decode** on layer split.
+- `--ssd-experts` + `--ple-io mmap` — keeps the 11.5 GiB PLE table in OS page cache on SSD without duplicating 16.25 GiB of experts in RAM.
+- `-DSTRATA_PORTABLE=ON` — compiles CPU fallback kernels compatible with **AVX2-only** CPUs (no AVX-512 required).
+- Kernel boot arg `amdgpu.ppfeaturemask=0xfff7ffff` — required for LACT fan curves on RX 7900 XT (kernel 7.0+).
+
+## Note on 6x272k VRAM Headroom
+
+With `--max-context 278528 --kv-resident 278528 --vram-reserve-mib 64` and `vision` active:
+- **GPU0:** 20,035 / 20,464 MiB used (**429 MiB free** at idle; **383 MiB** free at peak)
+- **GPU1:** 19,862 / 20,464 MiB used (**601 MiB free** at idle; **558 MiB** free at peak)
+
+Do not run other GPU-heavy processes on those two cards. If you want extra safety margin, set `--max-context 262144 --kv-resident 262144 --vram-reserve-mib 400` (~780 / ~940 MiB free).
+
+## Licenses & Attribution
+
+Built on top of:
+- [Strata](https://github.com/Niko1221/Strata) (MIT — see [LICENSE](LICENSE))
+- [Carnelian](https://github.com/android-imdad/Carnelian) (MIT — see [LICENSE.Carnelian](LICENSE.Carnelian))
+- Third-party model/drafter notices preserved in [notices/](notices/)

@@ -1,0 +1,11 @@
+build/
+*.gguf
+*.pack
+*.bin
+*.log
+*.out
+qwen4.json
+strata
+__pycache__/
+*.pyc
+.DS_Store

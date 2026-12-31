@@ -1,0 +1,274 @@
+--- a/serve/server.py
++++ b/serve/server.py
+@@ -8092,7 +8092,9 @@
+                 if old.is_file() and time.time() - old.stat().st_mtime > 7 * 86400:
+                     os.unlink(old.path)
+             ext = os.path.splitext(unquote(self.path.split("name=", 1)[1].split("&")[0]) if "name=" in self.path else "")[1].lower()
+-            dest = os.path.join(root, uuid.uuid4().hex + (ext if ext in (".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi") else ".mp4"))
++            stem = os.path.splitext(unquote(self.path.split("name=", 1)[1].split("&")[0]))[0] if "name=" in self.path else ""
++            stem = re.sub(r"[^\w.-]+", "_", stem).strip("._")[:60] or "video"       # the notebook takes its name from it
++            dest = os.path.join(root, stem + "-" + uuid.uuid4().hex[:8] + (ext if ext in (".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi") else ".mp4"))
+             left = length
+             try:
+                 with open(dest, "wb") as f:
+@@ -9068,7 +9070,58 @@
+                              "truncated": False, "stop_type": "limit" if last["finish"] == "length" else "eos",
+                              "timings": timings})
+ 
++        def _read_long_videos(self, req, messages):
++            """Videos over longvideo.DIRECT_S are read window by window (this server calls itself), and replaced by the
++            notes.  True: the event stream is already open; False: it is not; None: give up, nothing more to send."""
++            from serve import longvideo
++            found = longvideo.long_items(messages)
++            if not found:
++                return False
++            streaming = bool(req.get("stream"))
++            auth = {k: self.headers[k] for k in ("Authorization", "x-api-key") if self.headers.get(k)}
++            url = f"http://127.0.0.1:{self.server.server_address[1]}/v1/chat/completions"
++            gone = threading.Event()
++
++            def say(text):
++                if not streaming:
++                    return
++                try:
++                    chunk = {"choices": [{"index": 0, "delta": {"reasoning_content": text}}]}
++                    self.wfile.write(b"data: " + json.dumps(chunk, ensure_ascii=False).encode() + b"\n\n")
++                    self.wfile.flush()
++                except OSError:
++                    gone.set()
++
++            if streaming:
++                self._sse()
++                self._video_stream = True
++            try:
++                for item, path, seconds in found:
++                    text = longvideo.notes(path, seconds, url, auth,
++                                           lambda line: say(line + "\n"),
++                                           gone.is_set)
++                    item.clear()
++                    item.update(type="text", text=text)
++            except Exception as e:
++                if not streaming:
++                    raise ValueError(f"the video could not be read: {e}") from None
++                if not gone.is_set():
++                    self._chat_failed(f"the video could not be read: {e}")
++                return None
++            return streaming
++
+         def _openai(self, req):
++            self._video_stream = False
++            try:
++                self._openai_reply(req)
++            except ClientGone:
++                raise
++            except Exception as e:                            # the stream is already open (a long video was read
++                if not self._video_stream:                    # first): the failure goes into it, not as a new reply
++                    raise
++                self._chat_failed(str(e) or type(e).__name__)
++
++        def _openai_reply(self, req):
+             req = svc.with_shared(req, "openai")
+             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
+             messages, tools, kw = openai_to_messages(req)
+@@ -9081,6 +9134,9 @@
+             if validator is not None and req.get("strata_mcp"):
+                 raise ValueError("structured response_format with MCP is not supported")
+             svc.load()
++            streaming = self._read_long_videos(req, messages)
++            if streaming is None:                             # the client went away, or the failure was already sent
++                return
+             limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
+             limit_old = token_limit(req.get("max_tokens"), "max_tokens")      # (both checked, whichever is used)
+             max_req = max_new = limit_new or limit_old or 0                   # 0/-1: the rest
+@@ -9132,7 +9188,8 @@
+             chunks = self._capture(chunks, "openai")
+             if not req.get("stream"):
+                 return self._json(200, openai_collect(chunks))
+-            self._sse()
++            if not streaming:
++                self._sse()
+             # OpenAI's streaming contract: with "stream_options": {"include_usage": true} the usage rides in its own
+             # last chunk, "choices": []. Clients and gateways read it there (LiteLLM ignores a usage that sits on the
+             # finish_reason chunk and recounts the tokens itself, too low). Without the option the chunk is unchanged.
+--- a/serve/video.py
++++ b/serve/video.py
+@@ -18,8 +18,13 @@
+ from pathlib import Path
+ 
+ 
++# pixels a temporal pair is scaled down to: ~1 token per 32x32.  Short clips keep the reader's full size (~1024 tokens a
++# pair); longer ones share TOKEN_BUDGET, never below MIN_PAIR_TOKENS (640x360).
++TOKEN_BUDGET = int(os.environ.get("STRATA_VIDEO_TOKEN_BUDGET", "80000"))
++MIN_PAIR_TOKENS = int(os.environ.get("STRATA_VIDEO_MIN_PAIR_TOKENS", "225"))
++MAX_FRAME_PIXELS = int(os.environ.get("STRATA_VIDEO_MAX_PIXELS", str(960 * 540)))   # by area, so the shape is kept
+ DEFAULT_VIDEO_FPS = float(os.environ.get("STRATA_VIDEO_FPS", "2.0"))
+-DEFAULT_VIDEO_MAX_FRAMES = int(os.environ.get("STRATA_VIDEO_MAX_FRAMES", "32"))
++DEFAULT_VIDEO_MAX_FRAMES = int(os.environ.get("STRATA_VIDEO_MAX_FRAMES", "480"))
+ VIDEO_URL_MAX = int(os.environ.get("STRATA_VIDEO_MAX_MB", "1024")) << 20
+ 
+ 
+@@ -135,8 +140,13 @@
+ 
+     with tempfile.TemporaryDirectory(prefix="strata-video-") as td:
+         tmpdir = Path(td)
+-        video_path = _materialize_video(source, tmpdir, offline=offline)
++        clip = re.search(r"#clip=(\d+)-(\d+)$", source) if not source.startswith(("data:", "http:", "https:")) else None
++        video_path = _materialize_video(source[:clip.start()] if clip else source, tmpdir, offline=offline)
+         duration = _probe_duration(video_path)
++        start = 0.0
++        if clip:
++            start = float(clip[1])
++            duration = float(clip[2]) - start
+ 
+         # Choose an effective fps that keeps decoded frame count <= cap_frames across the whole clip.
+         eff_fps = target_fps
+@@ -147,13 +157,17 @@
+             elif est < 2.0:
+                 eff_fps = max(target_fps, 2.0 / max(duration, 0.1))
+ 
++        pairs_due = min(cap_frames, max(2.0, (duration or cap_frames) * eff_fps)) / 2
++        pixels = min(MAX_FRAME_PIXELS, int(max(MIN_PAIR_TOKENS, TOKEN_BUDGET / pairs_due) * 1024))
++        scale = f"scale=w='min(iw,trunc(sqrt({pixels}*iw/ih)/2)*2)':h=-2"
+         frames_dir = tmpdir / "frames"
+         frames_dir.mkdir()
+         pattern = str(frames_dir / "f_%05d.jpg")
+         cmd = [
+             ffmpeg, "-hide_banner", "-loglevel", "error",
++            *(["-ss", f"{start:.0f}", "-t", f"{duration:.0f}"] if clip else []),
+             "-i", str(video_path),
+-            "-vf", f"fps={eff_fps:.6f}",
++            "-vf", f"fps={eff_fps:.6f},{scale}",
+             "-q:v", "2",
+             "-frames:v", str(cap_frames + 4),
+             pattern,
+@@ -191,5 +205,5 @@
+             # Midpoint timestamp of temporal pair (i, i+1)
+             t0 = (i / max(n_frames - 1, 1)) * total_dur if n_frames > 1 else 0.0
+             t1 = ((i + 1) / max(n_frames - 1, 1)) * total_dur if n_frames > 1 else total_dur
+-            pairs.append(VideoPair(frame0=frame_bytes[i], frame1=frame_bytes[i + 1], timestamp_s=0.5 * (t0 + t1)))
++            pairs.append(VideoPair(frame0=frame_bytes[i], frame1=frame_bytes[i + 1], timestamp_s=start + 0.5 * (t0 + t1)))
+         return pairs
+--- /dev/null
++++ b/serve/longvideo.py
+@@ -0,0 +1,121 @@
++"""Videos over a minute: the model reads them in 5-minute parts at 1 frame a second and writes a notebook (a .md file
++with timestamped notes and a summary); the request then carries the notebook instead of the frames."""
++from __future__ import annotations
++
++import hashlib
++import json
++import os
++import re
++import tempfile
++import urllib.request
++from pathlib import Path
++
++from serve import video
++
++DIRECT_S = float(os.environ.get("STRATA_VIDEO_DIRECT_S", "60"))     # up to this long the frames go into the request itself
++WINDOW_S = float(os.environ.get("STRATA_VIDEO_WINDOW_S", "300"))
++MAX_S = 4 * 3600
++FPS = float(os.environ.get("STRATA_VIDEO_NOTES_FPS", "1"))
++NOTEBOOKS = Path(os.environ.get("STRATA_NOTEBOOK_DIR") or os.path.expanduser("~/llm/notebooks"))
++ASK = ("These are frames of the part from {a} to {b} of a longer video ({total} in all). Write detailed notes on this "
++       "part in Russian, in order, each entry starting with its time: what happens, scenes, actions, people, objects, "
++       "and every piece of on-screen text or number, copied exactly as shown. No introduction, no conclusion.")
++SUMMARY = ("Below are timestamped notes on a video of {total}. Write its summary in Russian, like a good YouTube "
++           "description: 3-6 sentences on what the video is about, then the key moments as a list with times.\n\n{notes}")
++
++
++def clock(s: float) -> str:
++    s = int(s)
++    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60:02d}:{s % 60:02d}"
++
++
++def long_items(messages: list[dict]) -> list[tuple[dict, str, float]]:
++    """(content item, file, duration) of every local video over the direct limit."""
++    found = []
++    for item in video_items(messages):
++        src = item.get("source") or ""
++        path = src[7:] if src.startswith("file://") else src
++        if "#clip=" in path or path.startswith(("data:", "http:", "https:", "\\\\", "//")) or not os.path.isfile(path):
++            continue
++        seconds = video._probe_duration(Path(path))
++        if seconds and seconds > DIRECT_S:
++            if seconds > MAX_S:
++                raise ValueError("a video over 4 hours is not read: cut it into parts")
++            found.append((item, path, seconds))
++    return found
++
++
++def video_items(messages):
++    return [i for m in messages if isinstance(m.get("content"), list) for i in m["content"] if i.get("type") == "video"]
++
++
++def _ask(url: str, auth: dict, content: list, max_tokens: int) -> str:
++    body = {"model": "strata", "stream": False, "temperature": 0, "max_tokens": max_tokens,
++            "chat_template_kwargs": {"enable_thinking": False}, "messages": [{"role": "user", "content": content}]}
++    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json", **auth})
++    with urllib.request.urlopen(req, timeout=1800) as r:
++        return json.load(r)["choices"][0]["message"]["content"].strip()
++
++
++def _write(path: Path, text: str) -> None:
++    os.makedirs(path.parent, mode=0o700, exist_ok=True)
++    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
++        tmp.write(text)
++    os.replace(tmp.name, path)
++
++
++def _notebook_path(video_file: str, key: str) -> Path:
++    stem = re.sub(r"-[0-9a-f]{8}$", "", Path(video_file).stem) or "video"      # the upload's own suffix is dropped
++    path = NOTEBOOKS / f"{stem}.md"
++    if path.is_file() and f"<!-- {key} -->" not in path.read_text(encoding="utf-8", errors="replace"):
++        path = NOTEBOOKS / f"{stem}-{key[:6]}.md"                              # another video of the same name
++    return path
++
++
++def notes(path: str, seconds: float, url: str, auth: dict, progress, cancelled) -> str:
++    """The notebook of the whole file, part by part.  `progress(line)` is called before each piece of work."""
++    st = os.stat(path)
++    key = hashlib.sha256(f"2|{os.path.realpath(path)}|{st.st_size}|{st.st_mtime_ns}|{WINDOW_S}|{FPS}|{ASK}".encode()).hexdigest()[:24]
++    cache = NOTEBOOKS / ".cache" / f"{key}.json"
++    try:
++        done = json.loads(cache.read_text(encoding="utf-8"))
++    except (OSError, ValueError):
++        done = {}
++    parts = done.setdefault("parts", [])
++    windows = []
++    a = 0.0
++    while a < seconds - 1:
++        windows.append((a, min(seconds, a + WINDOW_S)))
++        a += WINDOW_S
++    book = _notebook_path(path, key)
++
++    def check():
++        if cancelled():
++            raise ValueError("the client went away while the video was being read")
++
++    def save(summary=""):
++        body = "\n\n".join(f"## {clock(a)} - {clock(b)}\n\n{p}" for (a, b), p in zip(windows, parts))
++        text = f"<!-- {key} -->\n# {book.stem}\n\nLength {clock(seconds)}, chunks {len(parts)} of {len(windows)}, no audio.\n\n{body}\n"
++        _write(book, text + (f"\n## Summary\n\n{summary}\n" if summary else ""))
++        _write(cache, json.dumps(done, ensure_ascii=False))
++        return body
++
++    for n, (a, b) in enumerate(windows):
++        if n < len(parts):
++            continue
++        check()
++        progress(f"Watching video: chunk {n + 1} of {len(windows)} ({clock(a)} - {clock(b)})...")
++        parts.append(_ask(url, auth, [
++            {"type": "video_url", "video_url": {"url": f"{path}#clip={a:.0f}-{b:.0f}", "fps": FPS}},
++            {"type": "text", "text": ASK.format(a=clock(a), b=clock(b), total=clock(seconds))}], 1500))
++        save()
++    body = save(done.get("summary", ""))
++    if not done.get("summary"):
++        check()
++        progress("Writing summary...")
++        done["summary"] = _ask(url, auth, [{"type": "text", "text": SUMMARY.format(total=clock(seconds), notes=body)}], 1200)
++    body = save(done["summary"])
++    return (f"[A video of {clock(seconds)} was attached. It was watched in full ({len(windows)} parts, {FPS:g} frame a "
++            f"second, no sound) and the notebook below was saved to {book}. Answer from it; if nothing specific is asked, "
++            f"give the summary. Tell the user where the notebook file is.]\n{body}\n\n## Summary\n{done['summary']}\n"
++            f"[End of the video notebook.]")

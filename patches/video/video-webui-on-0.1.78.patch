@@ -1,0 +1,53 @@
+--- a/serve/web/app.js
++++ b/serve/web/app.js
+@@ -1057,7 +1057,8 @@
+       wrap.className = "msg-images";
+       for (const im of m.images) {
+         const shownSrc = im.url || (StrataHistory.validThumb(im.thumb) ? im.thumb : "");   // a stored preview only when it is one this page makes
+-        if (shownSrc) { const img = document.createElement("img"); img.src = shownSrc; img.alt = im.name || tr("chat.image", "image"); wrap.appendChild(img); }  // the session keeps the original, a reloaded chat shows the small preview
++        if (isVideoUrl(shownSrc)) { const v = document.createElement("video"); v.src = shownSrc; v.controls = true; v.muted = true; v.style.maxWidth = "320px"; wrap.appendChild(v); }
++        else if (shownSrc) { const img = document.createElement("img"); img.src = shownSrc; img.alt = im.name || tr("chat.image", "image"); wrap.appendChild(img); }  // the session keeps the original, a reloaded chat shows the small preview
+         else { const c = document.createElement("span"); c.className = "chip"; c.innerHTML = icon("image", "st-icon st-icon--sm"); c.append(im.name || tr("chat.image", "image")); wrap.appendChild(c); }
+       }
+       el.appendChild(wrap);
+@@ -1296,7 +1297,7 @@
+       const imgs = (m.images || []).filter((i) => i.url);
+       const text = userText(m);
+       out.push({role: "user", content: imgs.length ? [{type: "text", text},
+-        ...imgs.map((i) => ({type: "image_url", image_url: {url: i.url}}))] : text});
++        ...imgs.map((i) => (isVideoUrl(i.url) ? {type: "video_url", video_url: {url: i.url}} : {type: "image_url", image_url: {url: i.url}}))] : text});
+     } else if (!(busy && busy.msg === m)) {            // the answer being asked for now is not history yet
+       out.push(...assistantMessages(m));
+     }
+@@ -1615,8 +1616,22 @@
+ // history.js (StrataHistory.makeThumb, #5998 review): it never rejects and nothing waits for it, so a picture the browser cannot draw keeps its original.
+ const thumbDeps = {makeImage: () => new Image(), makeCanvas: () => document.createElement("canvas")};
+ 
++const MAX_VIDEO_FILE = 100e6;
++const isVideoUrl = (u) => typeof u === "string" && u.startsWith("data:video/");
+ function addFiles(files) {
+   for (const f of files) {
++    if (f.type.startsWith("video/") || /\.(mp4|m4v|mov|webm|mkv|avi)$/i.test(f.name)) {   // a video travels with the pictures: an entry whose URL is data:video/
++      if (!health.images) { toast("warn", tr("file.picturesOff", "Pictures are off"), tr("file.picturesOffText", "This model can't read pictures. You can still attach text files.")); continue; }
++      if (f.size > MAX_VIDEO_FILE) { toast("warn", tr("file.big", "File too large"), "Video is over 100 MB: " + f.name); continue; }
++      const r = new FileReader();
++      r.onload = () => {
++        const url = String(r.result).replace(/^data:[^;,]*/, "data:" + (f.type.startsWith("video/") ? f.type : "video/mp4"));
++        attachments.push({kind: "image", name: f.name, url});
++        renderAttachments();
++      };
++      r.readAsDataURL(f);
++      continue;
++    }
+     if (f.type.startsWith("image/")) {
+       if (!health.images) { toast("warn", tr("file.picturesOff", "Pictures are off"), tr("file.picturesOffText", "This model can't read pictures. You can still attach text files.")); continue; }
+       if (f.size > 20e6) { toast("warn", tr("file.pictureBig", "Picture too large"), tr("file.pictureBigText", "{name} is over 20 MB.", {name: f.name})); continue; }
+@@ -1693,7 +1708,7 @@
+ $("file").onchange = () => { addFiles($("file").files); $("file").value = ""; };
+ $("input").addEventListener("paste", (e) => {
+   if (!health.images) return;
+-  const files = [...(e.clipboardData || {}).files || []].filter((f) => f.type.startsWith("image/"));
++  const files = [...(e.clipboardData || {}).files || []].filter((f) => f.type.startsWith("image/") || f.type.startsWith("video/"));
+   if (files.length) { e.preventDefault(); addFiles(files); }
+ });
+ 
