@@ -2,7 +2,7 @@
 
 ![Engine](https://img.shields.io/badge/Engine-Strata%20%2F%20Carnelian%20(HIP)-0A7E8C)
 ![GPUs](https://img.shields.io/badge/GPUs-2x%20RX%207900%20XT%2020GB-ED1C24)
-![Tuning](https://img.shields.io/badge/Power%20Cap-231W%20(--80%20mV%20%7C%20VRAM%20%2B100%20MHz)-2EA043)
+![Tuning](https://img.shields.io/badge/Power%20Cap-231W%20PPT%20(--80%20mV%20%7C%20VRAM%20%2B100%20MHz)-2EA043)
 ![Context](https://img.shields.io/badge/Context-6x272K%20(1.63M)-0969DA)
 ![Solo Decode](https://img.shields.io/badge/Solo%20Decode-203%20tok%2Fs%20(1%20slot)-6E40C9)
 ![6-Way Decode](https://img.shields.io/badge/6--Way%20Decode-621--642%20tok%2Fs%20(6%20slots)-8957E5)
@@ -22,7 +22,7 @@ Reproducible patch set, build script, configuration preset, and full benchmarks 
 - **8,125 tok/s Prefill with Q4_0 KV Cache:** Fast WMMA prompt attention patched for `q4_0` KV saves **~2.6 GiB/GPU** vs `int8` with virtually zero prefill loss and identical recall.
 - **Real Concurrent Prefill + Decode (No 4-Second Freezes):** `STRATA_PIPED_CONCURRENT_FORCE=1` keeps 5 active writers streaming at **80–83 tok/s** (**0.45–0.60 s** max stall, 6x shorter) while a 6th session prefills 30k at **7.6–8.0k tok/s**.
 - **Near-Zero System RAM Required (~2.9 GiB Private):** `--ssd-experts` + `--ple-io mmap` eliminates the 16.25 GiB duplicate expert copy in RAM and keeps the **`IQ4_NL` PLE/n-gram table** (`160,003,584 × 128`, ~11 GiB) memory-mapped on SSD as evictable OS page cache. The entire running LLM stack uses only **~2.9 GiB** of real non-evictable private/anonymous RAM (`~2.5 GiB` `strata` + `~0.22 GiB` `strata-vision-hip` + `~0.18 GiB` launcher, `Swap: 0`) — runs comfortably on 16–32 GB RAM machines (our 61 GiB host sits at ~46–47 GiB free).
-- **Quiet, Undervolted, Budget-Platform Friendly:** Runs on **231 W power cap** (lowest allowed LACT limit), underclocked **2500 MHz** max core, **-80 mV** undervolt, and **2600 MHz** VRAM (+100 MHz OC), an **AVX2-only** 2014 Xeon (`-DSTRATA_PORTABLE=ON`), a **PCIe 2.0 x4** second slot, and a **SATA SSD** — no expensive DDR5, PCIe 5.0, or AVX-512 platform required.
+- **Quiet, Undervolted, Budget-Platform Friendly:** Runs on **231 W PPT power cap** (`power1_cap`, -10% from 257 W default PPT; ~270–280 W total board power), underclocked **2500 MHz** max core, **-80 mV** undervolt, and **2600 MHz** VRAM (+100 MHz OC), an **AVX2-only** 2014 Xeon (`-DSTRATA_PORTABLE=ON`), a **PCIe 2.0 x4** second slot, and a **SATA SSD** — no expensive DDR5, PCIe 5.0, or AVX-512 platform required.
 - **Built-In Smart Long-Video Pipeline (Direct from Server, Auto-Parallel Across Free Slots):** 1 GB uploads, 2-stage visual change detector (keeps real slide/board edits, drops static/fade frames), optional CPU speech-to-text, and final whole-video summary with SHA-256 caching. Queries `GET /slots` and dynamically dispatches frame descriptions across all idle slots (`free_slots - 1`, up to **5 parallel slots** on a 6-slot server while always reserving 1 slot for interactive chat). Also includes a built-in 1-slot chunked notebook fallback (**12-min 1080p clip: 72/72 codes in 119 s on 1 slot**, 0.3 s cached follow-up).
 - **Rock-Solid RDNA3 Stability & Turnkey Patches:** Fixes the ROCm pinned-transfer `illegal memory access` crash (`0/18` crashes), ships a 3-step build script + drop-in JSON preset, and documents every benchmark and failed experiment in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
@@ -32,7 +32,7 @@ Reproducible patch set, build script, configuration preset, and full benchmarks 
 |---|---|
 | **Engine** | Strata `0.2.29` / Carnelian `efc077c` (native HIP/ROCm, patched) |
 | **GPUs** | 2x AMD Radeon RX 7900 XT 20 GB (`gfx1100`): GPU0 PCIe 3.0 x16, GPU1 PCIe 2.0 x4 (display on a separate card, unused by LLM) |
-| **GPU Tuning (LACT, both cards)** | Max power limit capped at **231 W** (lowest allowed LACT slider), underclocked max core **2500 MHz**, voltage offset **-80 mV**, VRAM clock **2600 MHz** (+100 MHz OC) |
+| **GPU Tuning (LACT, both cards)** | Max PPT capped at **231 W** (`power1_cap` in LACT, lowest -10% slider from 257 W default PPT; ~270–280 W total board power), underclocked max core **2500 MHz**, voltage offset **-80 mV**, VRAM clock **2600 MHz** (+100 MHz OC) |
 | **VRAM — GPU0** (`6x272k` + vision) | `20,035 / 20,464 MiB` (**429 MiB free** idle, **383 MiB** free peak) — 22 layers, 5,632 experts (`8.94 GiB`) + DFlash2 replica |
 | **VRAM — GPU1** (`6x272k` + vision) | `19,862 / 20,464 MiB` (**601 MiB free** idle, **558 MiB** free peak) — 18 layers, 4,608 experts (`7.31 GiB`) + DFlash2 replica + `mmproj-BF16` (`958 MiB`) |
 | **System RAM Footprint** | **~2.9 GiB real private/anonymous RAM** across the entire LLM stack (`~2.5 GiB` engine + `~0.22 GiB` vision sidecar + `~0.18 GiB` launcher, `0 KiB` swap); the remaining `~12.5 GiB` in RSS is clean, instantly evictable OS page cache for the memory-mapped `IQ4_NL` PLE table on SSD (host: **64 GB DDR4-2400 server RAM**, 61 GiB usable, **~46–47 GiB free**; runs comfortably on 16–32 GB RAM hosts) |
