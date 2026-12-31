@@ -1,6 +1,6 @@
 # Benchmarks & Experiments (2x RX 7900 XT 20 GB, ROCm 10.2)
 
-All runs preserve `--ssd-experts`, `--ple-io mmap`, 100% resident experts in VRAM (10,240/10,240), `vision` enabled on GPU1, and zero `KV streaming`. Unless noted otherwise, decode/prefill tests use 30–31k token needle-in-a-haystack prompts (10 six-digit locker codes in order + word counting, `temperature=0`, `/no_think`).
+All runs preserve `--ssd-experts`, `--ple-io mmap`, 100% resident experts in VRAM (10,240/10,240), `vision` enabled on GPU1, and zero `KV streaming`. Unless noted otherwise, decode/prefill tests use 30–31k token needle-in-a-haystack prompts (10 six-digit locker codes in order + word counting) with **`/no_think`** (`temperature=0`, thinking disabled per prompt, server profile `"effort": "low"`).
 
 ---
 

@@ -17,7 +17,7 @@ Reproducible patch set, build script, configuration preset, and full benchmarks 
 | **1 writer during 2nd prefill (30k)** | stalled | **21.6 tok/s** (0.51 s stall, 8062 pf) | smooth streaming |
 | **Long video input (12 min, 1080p)** | not supported | **119 s** (72/72 codes, 0.3 s follow-up) | chunked notebook |
 
-All benchmarks preserve `--ssd-experts` and `--ple-io mmap` (zero duplicate 16 GiB expert copy in system RAM, zero `KV streaming`). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for every full table, quality check, and failed experiment.
+All benchmarks preserve `--ssd-experts` and `--ple-io mmap` (zero duplicate 16 GiB expert copy in system RAM, zero `KV streaming`). All speed and quality runs use **`/no_think`** (`temperature=0`, thinking disabled per prompt, server profile `"effort": "low"`). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for every full table, quality check, and failed experiment.
 
 ## Reference Hardware
 
