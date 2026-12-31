@@ -22,6 +22,7 @@ All benchmarks preserve `--ssd-experts` and `--ple-io mmap` (zero duplicate 16 G
 ## Reference Hardware
 
 - **GPUs:** 2x AMD Radeon RX 7900 XT 20 GB (`gfx1100`): GPU0 PCIe 3.0 x16, GPU1 PCIe 2.0 x4 (display runs on a separate card, unused by LLM)
+- **GPU tuning (LACT, both cards):** minimum TDP **231 W**, max core clock **2500 MHz**, voltage offset **-80 mV**, VRAM clock **2600 MHz** (+100 MHz OC)
 - **CPU:** Intel Xeon E5-2699 v3 (**AVX2 only**, no AVX-512)
 - **RAM:** 61 GiB DDR4 (only ~14–15 GiB used during serving, ~46–47 GiB free)
 - **Storage:** SATA SSD (PLE/n-gram table memory-mapped with `--ple-io mmap`)
